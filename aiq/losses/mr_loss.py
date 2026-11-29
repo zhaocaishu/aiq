@@ -22,7 +22,7 @@ class MarginRankingLoss(nn.Module):
         tau: float = 1.0,
         top_k: int = 30,
         num_pairs: Optional[int] = 4096,
-        head_weight: float = 0.7,
+        head_weight: float = 1.0,
     ):
         super().__init__()
         if not math.isfinite(margin) or margin < 0:
@@ -54,14 +54,16 @@ class MarginRankingLoss(nn.Module):
         self, preds: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         n = preds.numel()
-        if self.num_pairs is None or n * (n - 1) // 2 <= self.num_pairs:
+        empty = torch.empty(0, dtype=torch.long, device=preds.device)
+        if self.head_weight == 1.0:
+            global_i, global_j = empty, empty
+        elif self.num_pairs is None or n * (n - 1) // 2 <= self.num_pairs:
             global_i, global_j = torch.triu_indices(n, n, offset=1, device=preds.device)
         else:
             global_i = torch.randint(n, (self.num_pairs,), device=preds.device)
             global_j = torch.randint(n - 1, (self.num_pairs,), device=preds.device)
             global_j = global_j + (global_j >= global_i).long()
 
-        empty = torch.empty(0, dtype=torch.long, device=preds.device)
         head_i, head_j = empty, empty
         if 0 < self.top_k < n:
             order = torch.argsort(preds, descending=True, stable=True)
