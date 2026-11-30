@@ -30,7 +30,8 @@ data_handler:
             - "CS_TURN_(?:MA|STD)(?:5|10|20|30|60)$"
             - "CS_TURN_RATE$"
             - "CS_RET_STD20$"
-            - "CS_HF_(?:RV|UP_VAR|DOWN_VAR)$"
+            - "CS_LOG_AMT20$"
+            - "CS_HF_RV$"
 dataset:
   class: CSDataset
   module_path: aiq.dataset.dataset

@@ -729,8 +729,7 @@ class Alpha158(DataHandler):
             "CS_HF_RV",
             "CS_HF_SKEW",
             "CS_HF_KURT",
-            "CS_HF_UP_VAR",
-            "CS_HF_DOWN_VAR",
+            "CS_HF_RV_IMB",
             "CS_HF_TAIL_RET",
             "CS_HF_AMIHUD",
             "CS_HF_SIGNED_AMT_IMB",
@@ -752,8 +751,6 @@ class Alpha158(DataHandler):
         if len(returns) < 20:
             return pd.Series(np.nan, index=self.hf_feature_names, dtype="float32")
 
-        positive_returns = returns[returns > 0]
-        negative_returns = returns[returns < 0]
         # Bars use interval-end timestamps: 09:35-10:00 and 14:35-15:00.
         open_group = group[group["Bar_minute"].between(575, 600)]
         tail_group = group[group["Bar_minute"].between(875, 900)]
@@ -789,15 +786,21 @@ class Alpha158(DataHandler):
             if volume_complete
             else np.nan
         )
-        realized_variance = np.sum(returns**2)
-        variance_complete = day_complete and realized_variance > 0
+        squared_returns = returns**2
+        realized_variance = squared_returns.sum()
+        variance_complete = day_complete and 0 < realized_variance < np.inf
+        # Weight each bar's direction by its share of daily realized variance.
+        variance_imbalance = (
+            (np.sign(returns) * squared_returns).sum() / realized_variance
+            if variance_complete
+            else np.nan
+        )
 
         features = [
             realized_variance,
             returns.skew(),
             returns.kurtosis(),
-            np.sum(positive_returns**2),
-            np.sum(negative_returns**2),
+            variance_imbalance,
             np.prod(1 + tail_returns) - 1 if tail_complete else np.nan,
             np.log1p(np.mean(illiquidity) * 1e8),
             ((np.sign(returns) * return_amounts).sum() / (total_return_amount + 1e-12)),
