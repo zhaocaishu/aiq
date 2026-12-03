@@ -221,12 +221,12 @@ class Evaluator:
         observed = top_pred.loc[np.isfinite(top_pred[self.label_col])]
         reference = group.loc[np.isfinite(group[self.label_col])]
         stats = {
+            f"PoolExcessReturn@Top{k}": np.nan,
+            f"IndexExcessReturn@Top{k}": np.nan,
+            f"MeanReturn@Top{k}": np.nan,
+            f"WinRate@Top{k}": np.nan,
             f"TopHitRate@Top{k}": np.nan,
             f"WorstHitRate@Top{k}": np.nan,
-            f"WinRate@Top{k}": np.nan,
-            f"TopReturn@Top{k}": np.nan,
-            f"IndexExcessReturn@Top{k}": np.nan,
-            f"PoolExcessReturn@Top{k}": np.nan,
             f"LabelCoverage@Top{k}": (
                 len(observed) / len(top_pred) if len(top_pred) > 0 else np.nan
             ),
@@ -235,7 +235,7 @@ class Evaluator:
             return stats
 
         top_return = observed[self.label_col].mean()
-        stats[f"TopReturn@Top{k}"] = top_return
+        stats[f"MeanReturn@Top{k}"] = top_return
         # The pool baseline includes only the day's stocks with finite signals.
         stats[f"PoolExcessReturn@Top{k}"] = top_return - reference[self.label_col].mean()
 
@@ -371,7 +371,7 @@ class Evaluator:
         )
         portfolio_display = {
             name: portfolio_stats.get(name, np.nan)
-            for name in ("ARR", "Sharpe", "MaxDrawdown", "AnnVol", "AvgTurnover")
+            for name in ("ARR", "MaxDrawdown", "Sharpe", "AnnVol", "AvgTurnover")
         }
         portfolio_table = self._format_metrics(
             portfolio_display,
@@ -392,16 +392,21 @@ class Evaluator:
             disable_numparse=True,
             colalign=("left", "right", "right") if not monthly_display.empty else None,
         )
-        report = (
-            f"排序能力（RankICIR 未年化）\n{rank_table}\n\n"
-            f"Top{self.top_k} 选股表现（标签收益，未扣费、未年化）\n{topk_table}\n\n"
-            f"策略回测（含交易费用）\n{portfolio_table}\n\n"
-            f"十分组收益（Q1 最低分，Q10 最高分；未扣费、未年化）\n{quantile_table}\n\n"
-            f"月度 RankIC\n{monthly_table}\n\n"
-            "说明：IndexExcessReturn 相对指数基准，PoolExcessReturn 相对有有效预测的股票池；\n"
-            "LabelCoverage 为已选股票的标签覆盖率，选股统计仅使用其中可观测的标签；\n"
-            "Days 为对应指标有效的日期数，-- 表示无法计算。"
-        )
+        sections = [
+            "## 模型评测",
+            "按信号日评估预测分数。标签收益未扣费、未年化，表中 -- 表示无法计算。",
+            f"### Top{self.top_k} 选股表现\n\n{topk_table}",
+            f"PoolExcessReturn 相对当日有效预测池，IndexExcessReturn 相对指数 {self.benchmark}。"
+            "LabelCoverage 为入选股票的标签覆盖率，收益仅统计标签可观测的股票。",
+            f"### 排序能力\n\n{rank_table}\n\nRankICIR 未年化。",
+            f"### 十分组收益\n\n{quantile_table}\n\nQ1 预测分最低，Q10 最高。Days 为有效日期数。",
+            f"### 月度 RankIC\n\n{monthly_table}",
+        ]
         if self.risk_results is not None:
-            report += "\n\n" + self.risk_evaluator.format_report(self.risk_results)
-        return report
+            sections.extend(
+                ["### 风险诊断", self.risk_evaluator.format_report(self.risk_results)]
+            )
+        sections.extend(
+            ["## 策略回测", "基于模拟持仓和成交记录，收益已扣除交易费用。", portfolio_table]
+        )
+        return "\n\n".join(sections)

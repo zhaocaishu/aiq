@@ -177,7 +177,7 @@ python3 tools/eval.py \
 | `RankIC` / `RankICIR` | 每日 Spearman 相关系数的均值，以及均值除以标准差；RankICIR 未年化 |
 | `TopHitRate` / `WorstHitRate` | 预测 TopK 中，标签可观测股票命中真实最好 / 最差 K 只股票的比例 |
 | `WinRate` | 预测 TopK 中，标签收益高于同期指数基准收益的比例；仅统计股票与基准收益均可观测的样本 |
-| `TopReturn` | 预测 TopK 的平均标签收益 |
+| `MeanReturn` | 预测 TopK 中标签可观测股票的等权平均收益 |
 | `IndexExcessReturn` | TopK 标签收益相对同期指数基准的超额收益 |
 | `PoolExcessReturn` | TopK 标签收益相对当日有效预测池等权收益的超额收益 |
 | `LabelCoverage` | 已选 TopK 中标签可观测的比例 |

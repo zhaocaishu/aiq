@@ -337,7 +337,14 @@ class RiskEvaluator:
                             else (f"{x:.2%}" if column in percentages else f"{x:.4f}")
                         )
                     )
-            return frame.to_markdown(index=False, disable_numparse=True)
+            return frame.to_markdown(
+                index=False,
+                disable_numparse=True,
+                colalign=tuple(
+                    "left" if col in ("Period", "Factor", "Group") else "right"
+                    for col in columns
+                ),
+            )
 
         exposures = render(
             summary["exposures"],
@@ -403,13 +410,13 @@ class RiskEvaluator:
             else "无样本"
         )
         return (
-            f"预测风险暴露（连续变量为标准差单位；行业为权重差的小数）\n{exposures}\n\n"
-            f"同风险组内评估（分位组1最低；组内高/低分各20%，同分并列）\n{groups}\n\n"
-            f"Top{self.top_k} 收益归因（按年汇总每日均值，未扣费、未年化）\n{attribution}\n\n"
-            f"归因日期状态：{status_text}\n"
-            "归因在风险和标签完整的共同样本上计算，可能与全池 PoolExcessReturn 不同；"
-            "TopK 先选后过滤，缺失不补选。Pool/TopCoverage 在暴露表指风险覆盖率，"
-            "在归因表指风险及标签共同覆盖率。\n"
-            "行业贡献依赖所选风险模型，Residual 不是纯 alpha；本报告不归因实际持仓收益，"
-            "不对重叠标签报告独立样本显著性。"
+            f"#### 预测风险暴露\n\n连续变量以标准差为单位，行业暴露以权重差的小数表示。\n\n{exposures}\n\n"
+            f"#### 同风险组内评估\n\n分位组 1 最低。组内高分和低分各取 20%，同分并列。\n\n{groups}\n\n"
+            f"#### Top{self.top_k} 收益归因\n\n按年汇总每日归因均值，未扣费、未年化。\n\n{attribution}\n\n"
+            f"各归因状态的日期数为 {status_text}。\n\n"
+            "TopK 先选后过滤，缺失不补选。归因基于风险和标签均完整的样本，"
+            "其 PoolExcessReturn 可能与全池值不同。PoolCoverage 和 TopCoverage "
+            "在暴露表中指风险覆盖率，在归因表中指风险和标签的共同覆盖率。\n\n"
+            "行业贡献和 Residual 取决于所选风险模型。本表解释信号组合的标签收益。"
+            "标签持有期重叠，报告仅提供描述性统计。"
         )
