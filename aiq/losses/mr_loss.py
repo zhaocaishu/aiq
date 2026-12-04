@@ -8,8 +8,9 @@ import torch.nn.functional as F
 class MarginRankingLoss(nn.Module):
     """Pairwise ranking loss for one daily cross-section.
 
-    Compare the predicted TopK with the next K stocks. Realized return gaps
-    weight each pair, counting shortfalls below the day's Kth-lowest return twice.
+    Compare the predicted TopK with the next K stocks. Cross-sectional
+    target-rank distances weight each pair, limiting the influence of extreme
+    return magnitudes. Tied returns share their midpoint rank.
     """
 
     def __init__(self, top_k: int = 30):
@@ -32,13 +33,13 @@ class MarginRankingLoss(nn.Module):
         pair_j: torch.Tensor,
         preds: torch.Tensor,
         targets: torch.Tensor,
+        target_ranks: torch.Tensor,
     ) -> torch.Tensor:
-        cutoff = targets.kthvalue(self.top_k).values
-        adjusted_targets = targets - (cutoff - targets).clamp_min(0)
-        diff_r = adjusted_targets[pair_i] - adjusted_targets[pair_j]
+        diff_r = (targets[pair_i] - targets[pair_j]).detach()
         diff_s = preds[pair_i] - preds[pair_j]
 
-        weights = diff_r.abs()
+        # Rank distance avoids domination by extreme return magnitudes.
+        weights = (target_ranks[pair_i] - target_ranks[pair_j]).abs()
         loss = F.softplus(-diff_r.sign() * diff_s)
         # Tied returns have zero weight, including when all pairs are tied.
         weight_sum = weights.sum()
@@ -69,11 +70,20 @@ class MarginRankingLoss(nn.Module):
         preds = preds[valid]
         targets = targets[valid]
 
-        if preds.numel() < 2 * self.top_k:
+        n = preds.numel()
+        if n < 2 * self.top_k:
             return preds.sum() * 0.0
 
         pair_i, pair_j = self._sample_pairs(preds)
 
+        # Equal returns share the midpoint of their cross-sectional ranks.
+        _, groups, counts = torch.unique(
+            targets, sorted=True, return_inverse=True, return_counts=True
+        )
+        first_ranks = counts.cumsum(dim=0) - counts
+        midranks = first_ranks + (counts - 1).to(dtype) / 2
+        target_ranks = midranks[groups] / (n - 1)
+
         centered_preds = preds - preds.mean()
         preds = centered_preds / centered_preds.square().mean().clamp_min(1e-8).sqrt()
-        return self._pair_loss(pair_i, pair_j, preds, targets)
+        return self._pair_loss(pair_i, pair_j, preds, targets, target_ranks)
