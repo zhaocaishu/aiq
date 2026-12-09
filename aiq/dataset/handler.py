@@ -840,11 +840,10 @@ class Alpha158(DataHandler):
             prepared_df[timestamp_col].dt.hour * 60
             + prepared_df[timestamp_col].dt.minute
         )
-        prepared_df["Adj_close"] = prepared_df["Close"] * prepared_df["Adj_factor"]
 
         # Sorting must precede pct_change so returns remain strictly intraday.
         prepared_df = prepared_df.sort_values(timestamp_col)
-        prepared_df["Ret_5m"] = prepared_df.groupby("Date")["Adj_close"].pct_change(
+        prepared_df["Ret_5m"] = prepared_df.groupby("Date")["Close"].pct_change(
             fill_method=None
         )
         previous_minute = prepared_df.groupby("Date")["Bar_minute"].shift()
