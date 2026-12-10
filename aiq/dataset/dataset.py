@@ -304,6 +304,7 @@ class TSDataset(Dataset):
         stock_ts_features = features[:, :, self.stock_ts_feature_indices]
         stock_cs_features = features[:, -1, self.stock_cs_feature_indices]
         stock_fund_features = features[:, -1, self.stock_fund_feature_indices]
+        stock_industry_ids = features[:, -1, [self.industry_index_l1, self.industry_index_l2]]
         market_state_features = features[:, :, self.market_feature_indices]
 
         # Data Normalization Pipeline
@@ -320,13 +321,9 @@ class TSDataset(Dataset):
         data_dict = {
             "sample_indices": sample_indices.astype(np.int64),
             "ts_slices": [(s.start, s.stop) for s in ts_slices],
-            "stock_industry_ids": np.stack(
-                [
-                    features[:, -1, self.industry_index_l1].astype(np.int64),
-                    features[:, -1, self.industry_index_l2].astype(np.int64),
-                ],
-                axis=1,
-            ),
+            "stock_industry_ids": np.where(
+                np.isfinite(stock_industry_ids), stock_industry_ids, -1
+            ).astype(np.int64),
             "stock_ts_features": stock_ts_features,
             "stock_cs_features": stock_cs_features,
             "stock_fund_features": stock_fund_features,

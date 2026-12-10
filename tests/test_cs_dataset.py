@@ -24,6 +24,7 @@ def test_cs_dataset_matches_ppnet_samples_features_and_labels(tmp_path):
         dtype=np.float32,
     )
     data = data.drop(index=(days[0], "S12"))
+    data.loc[(days[1], "S00"), ["IND_CLS_L1", "IND_CLS_L2"]] = [0, np.nan]
     data.loc[(days[1], "S10"), "CS_VOLUME"] = np.nan
     data.loc[(days[1], "S11"), ["CS_PRICE", "RET_5D"]] = [10000, np.nan]
     members = [(days[1], s) for s in stocks[:-1]] + [(days[2], s) for s in stocks[1:]]
@@ -43,6 +44,7 @@ def test_cs_dataset_matches_ppnet_samples_features_and_labels(tmp_path):
     )
     tree = CSDataset(**kwargs)
     ppnet = TSDataset(**kwargs)
+    np.testing.assert_array_equal(ppnet[0]["stock_industry_ids"][0], [0, -1])
     assert tree.feature_names == ["CS_PRICE", "CS_VOLUME"]
 
     # S12 joins before it has two observations; S13 enters with pre-segment history.

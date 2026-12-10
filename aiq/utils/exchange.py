@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 from typing import Dict, Optional, Any
 
 from .decision import Order
@@ -35,13 +36,13 @@ class Exchange:
             return True
 
         price = row.get(price_col)
-        if price is None or not np.isfinite(price) or price <= 0:
+        if pd.isna(price) or not np.isfinite(price) or price <= 0:
             return True
 
         up_limit = row.get(up_limit_col)
         down_limit = row.get(down_limit_col)
 
-        if up_limit is None or down_limit is None:
+        if pd.isna(up_limit) or pd.isna(down_limit):
             return True
 
         valid_up = (np.isfinite(up_limit) and up_limit > 0) or up_limit == np.inf
@@ -69,7 +70,7 @@ class Exchange:
             return True
 
         close = row.get("Close")
-        if close is None or not np.isfinite(close) or close <= 0:
+        if pd.isna(close) or not np.isfinite(close) or close <= 0:
             return True
 
         return False
