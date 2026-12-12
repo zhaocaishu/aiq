@@ -135,19 +135,15 @@ class Alpha158(DataHandler):
         df: pd.DataFrame,
         calendar: pd.DatetimeIndex,
     ) -> pd.DataFrame:
-        """
-        Align one instrument to the market trading calendar.
+        """Align daily quotes for one instrument to the trading calendar.
 
-        A completely missing row between the first available quotation and the
-        handler end date is treated as a suspension day. On such days:
+        Preserve explicit suspension flags and set ``Is_suspend`` to 1 for
+        missing trading days between the first and last quotes. Missing
+        field values alone do not indicate a suspension.
 
-        - OHLC and pre-close are set to the latest available close;
-        - volume, amount, turnover and money-flow fields are set to zero;
-        - adjustment factor, fundamentals and classifications are forward-filled;
-        - ``Is_suspended`` is set to 1.
-
-        Existing rows with partially missing fields are not classified as
-        suspensions, so ordinary data-quality problems are not silently hidden.
+        On suspension days, use the last available close for OHLC and
+        ``Pre_Close``, set price changes and trading activity to zero, and
+        forward-fill adjustment factors, fundamentals, and industry codes.
         """
         if df.empty:
             return df
@@ -179,13 +175,17 @@ class Alpha158(DataHandler):
         original_dates = aligned.index
         aligned = aligned.reindex(instrument_calendar)
         suspension_mask = ~aligned.index.isin(original_dates)
+        if "Is_suspend" in aligned:
+            suspension_mask |= (
+                aligned["Is_suspend"].eq(1).to_numpy(dtype=bool, na_value=False)
+            )
 
         aligned["Instrument"] = instrument
-        aligned["Is_suspended"] = suspension_mask.astype(np.int8)
+        aligned["Is_suspend"] = suspension_mask.astype(np.int8)
 
         # Use the last observable close as the unchanged reference price during
         # suspension. This preserves a fixed market-calendar horizon.
-        previous_close = aligned["Close"].ffill()
+        previous_close = aligned["Close"].mask(suspension_mask).ffill()
         for column in ["Open", "High", "Low", "Close", "Pre_Close"]:
             if column in aligned.columns:
                 aligned.loc[suspension_mask, column] = previous_close.loc[
@@ -288,7 +288,7 @@ class Alpha158(DataHandler):
         volume = df["Volume"] * 100  # 股
         amount = df["AMount"] * 1000  # 元
         vwap = amount / (volume + 1e-12)
-        vwap = vwap.where(df["Is_suspended"] == 0, df["Close"])
+        vwap = vwap.where(df["Is_suspend"] == 0, df["Close"])
 
         # Adjusted prices
         adj_factor = df["Adj_factor"]
@@ -637,7 +637,7 @@ class Alpha158(DataHandler):
         # Concat features
         feature_df = pd.concat(
             [
-                df[["Instrument", "Date"]],
+                df[["Instrument", "Date", "Is_suspend"]],
                 pd.concat(
                     [
                         features[i].rename(feature_names[i])
@@ -691,15 +691,12 @@ class Alpha158(DataHandler):
             (returns_5d > 0).astype(float).where(returns_5d.notna())
         )
 
-        reference = values
+        reference_mask = feature_df["Is_suspend"].eq(0)
         if self.instruments_d is not None:
-            member_mask = pd.Series(
-                pd.MultiIndex.from_frame(feature_df[["Instrument", "Date"]]).isin(
-                    self.instruments_d
-                ),
-                index=feature_df.index,
-            )
-            reference = values.where(member_mask, axis=0)
+            reference_mask &= pd.MultiIndex.from_frame(
+                feature_df[["Instrument", "Date"]]
+            ).isin(self.instruments_d)
+        reference = values.where(reference_mask, axis=0)
 
         # Exclude the stock itself; require at least two valid industry peers.
         groups = reference.groupby([feature_df["Date"], feature_df["IND_CLS_L1"]])
@@ -957,7 +954,7 @@ class Alpha158(DataHandler):
         if self.label_price == "close":
             price = df["Close"] * adj_factor
 
-            tradable = df["Is_suspended"].eq(0) & price.notna() & price.gt(0)
+            tradable = df["Is_suspend"].eq(0) & price.notna() & price.gt(0)
 
         elif self.label_price == "vwap":
             volume = df["Volume"] * 100
@@ -967,7 +964,7 @@ class Alpha158(DataHandler):
             price = vwap * adj_factor
 
             tradable = (
-                df["Is_suspended"].eq(0)
+                df["Is_suspend"].eq(0)
                 & volume.gt(0)
                 & amount.gt(0)
                 & price.notna()
@@ -994,21 +991,27 @@ class Alpha158(DataHandler):
         processors: List[Processor] = [],
         mode: str = "train",
     ) -> pd.DataFrame:
+        suspended = df.pop("Is_suspend") if "Is_suspend" in df else None
         column_tuples = [("feature", feature_name) for feature_name in feature_names]
         if label_names:
             column_tuples.extend([("label", label_name) for label_name in label_names])
         df.columns = pd.MultiIndex.from_tuples(column_tuples)
 
-        reference_mask = None
+        active = suspended.eq(0) if suspended is not None else None
+        reference_mask = active
         fit_instruments = None
         if self.instruments_d is not None and "Instrument" in df.index.names:
             reference_mask = pd.Series(
                 df.index.swaplevel().isin(self.instruments_d), index=df.index
             )
+            if active is not None:
+                reference_mask &= active
             if mode == "train" and processors:
                 # Keep the history of all stocks known by the fit cutoff.
                 fit_instruments = {
-                    code for code, date in self.instruments_d if date <= self.fit_end_time
+                    code
+                    for code, date in self.instruments_d
+                    if date <= self.fit_end_time
                 }
 
         for proc in processors:
@@ -1017,6 +1020,8 @@ class Alpha158(DataHandler):
                 fit_mask = (dates >= self.fit_start_time) & (dates <= self.fit_end_time)
                 if fit_instruments is not None:
                     fit_mask &= df.index.isin(fit_instruments, level="Instrument")
+                if active is not None:
+                    fit_mask &= active.reindex(df.index).to_numpy()
                 fit_df = df.loc[fit_mask]
                 proc.fit(fit_df)
 
@@ -1030,6 +1035,8 @@ class Alpha158(DataHandler):
                 df = proc(df)
 
         df.columns = df.columns.droplevel()
+        if suspended is not None:
+            df["Is_suspend"] = suspended
         return df
 
     def fetch_data(self) -> dict:
@@ -1244,7 +1251,7 @@ class Alpha158(DataHandler):
             + list(raw_data["feature_names"][offset:])
         )
         feature_label_df = feature_label_df.set_index(["Date", "Instrument"])[
-            self.feature_names + self.label_names
+            self.feature_names + self.label_names + ["Is_suspend"]
         ].sort_index()
 
         # Cached forward returns must not reveal quotations beyond this

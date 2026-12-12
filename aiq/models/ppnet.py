@@ -214,7 +214,9 @@ class PPNetModel(BaseModel):
             if not valid_mask.any():
                 continue
 
-            loss_i = self.criterion(preds_i[valid_mask], labels_i[valid_mask])
+            if not isinstance(self.criterion, HybridLoss):
+                preds_i, labels_i = preds_i[valid_mask], labels_i[valid_mask]
+            loss_i = self.criterion(preds_i, labels_i)
             weighted_loss = self.label_weights[label_idx] * loss_i
             total_loss = (
                 weighted_loss if total_loss is None else total_loss + weighted_loss

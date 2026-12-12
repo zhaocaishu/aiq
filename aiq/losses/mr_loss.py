@@ -63,16 +63,17 @@ class MarginRankingLoss(nn.Module):
                 f"Non-finite model predictions detected: {bad_count} values"
             )
 
-        valid = torch.isfinite(targets)
-        preds = preds[valid]
-        targets = targets[valid]
-
-        n = preds.numel()
-        if n < 2 * self.top_k:
+        if preds.numel() < 2 * self.top_k:
             return preds.sum() * 0.0
 
+        # Group membership depends only on predicted scores.
         pair_i, pair_j = self._sample_pairs(preds)
+        valid = torch.isfinite(targets)
+        valid_pairs = valid[pair_i] & valid[pair_j]
+        if not valid_pairs.any():
+            return preds.sum() * 0.0
 
-        centered_preds = preds - preds.mean()
-        preds = centered_preds / centered_preds.square().mean().clamp_min(1e-8).sqrt()
-        return self._pair_loss(pair_i, pair_j, preds, targets)
+        centered_preds = preds - preds[valid].mean()
+        variance = centered_preds[valid].square().mean()
+        preds = centered_preds / variance.clamp_min(1e-8).sqrt()
+        return self._pair_loss(pair_i[valid_pairs], pair_j[valid_pairs], preds, targets)

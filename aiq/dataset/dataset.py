@@ -77,6 +77,8 @@ class CSDataset(Dataset):
         members = DataLoader.load_instruments(data_dir, universe, start, end)
         member_index = pd.MultiIndex.from_frame(members[["Date", "Instrument"]])
         eligible = (history >= seq_len - 1) & window.index.isin(member_index)
+        if "Is_suspend" in window:
+            eligible &= window["Is_suspend"].eq(0)
         self.data = window.loc[eligible, self.feature_names + self.label_names].copy()
 
         cs = slice(0, len(self.feature_names))
@@ -228,8 +230,13 @@ class TSDataset(Dataset):
 
         # Group valid slices by date
         daily_slices = defaultdict(list)
+        suspended = (
+            self.data["Is_suspend"].to_numpy() if "Is_suspend" in self.data else None
+        )
         for i, (instrument, date) in enumerate(self._index):
             if not self._in_segment_and_pool(instrument, date):
+                continue
+            if suspended is not None and suspended[i]:
                 continue
 
             # Ensure slice has exact sequence length
