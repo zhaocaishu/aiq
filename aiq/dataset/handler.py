@@ -201,12 +201,15 @@ class Alpha158(DataHandler):
             "Turnover_rate",
             "Turnover_rate_f",
             "Volume_ratio",
-            "Mfd_inflow_vol_ratio",
-            "Mfd_large_amount_ratio",
         ]
         for column in zero_fill_columns:
             if column in aligned.columns:
                 aligned.loc[suspension_mask, column] = 0.0
+
+        # Money flow ratios are undefined without trading.
+        for column in ["Mfd_inflow_vol_ratio", "Mfd_large_amount_ratio"]:
+            if column in aligned.columns:
+                aligned.loc[suspension_mask, column] = np.nan
 
         # Only use information already known at that time. Backward filling is
         # intentionally avoided to prevent future information leakage.
@@ -691,11 +694,13 @@ class Alpha158(DataHandler):
             (returns_5d > 0).astype(float).where(returns_5d.notna())
         )
 
-        reference_mask = feature_df["Is_suspend"].eq(0)
+        non_suspended_mask = feature_df["Is_suspend"].eq(0)
+        reference_mask = non_suspended_mask
         if self.instruments_d is not None:
-            reference_mask &= pd.MultiIndex.from_frame(
+            universe_mask = pd.MultiIndex.from_frame(
                 feature_df[["Instrument", "Date"]]
             ).isin(self.instruments_d)
+            reference_mask = non_suspended_mask & universe_mask
         reference = values.where(reference_mask, axis=0)
 
         # Exclude the stock itself; require at least two valid industry peers.
@@ -924,6 +929,7 @@ class Alpha158(DataHandler):
             on=["Date", "Instrument"],
             how="left",
         ).sort_values(["Instrument", "Date"])
+        feature_df.loc[feature_df["Is_suspend"].eq(1), self.hf_feature_names] = np.nan
 
         # Track the persistence of intraday direction and tail participation.
         for name in [
@@ -997,15 +1003,18 @@ class Alpha158(DataHandler):
             column_tuples.extend([("label", label_name) for label_name in label_names])
         df.columns = pd.MultiIndex.from_tuples(column_tuples)
 
-        active = suspended.eq(0) if suspended is not None else None
-        reference_mask = active
+        non_suspended_mask = suspended.eq(0) if suspended is not None else None
+        reference_mask = non_suspended_mask
         fit_instruments = None
         if self.instruments_d is not None and "Instrument" in df.index.names:
-            reference_mask = pd.Series(
+            universe_mask = pd.Series(
                 df.index.swaplevel().isin(self.instruments_d), index=df.index
             )
-            if active is not None:
-                reference_mask &= active
+            reference_mask = (
+                universe_mask
+                if non_suspended_mask is None
+                else non_suspended_mask & universe_mask
+            )
             if mode == "train" and processors:
                 # Keep the history of all stocks known by the fit cutoff.
                 fit_instruments = {
@@ -1020,8 +1029,8 @@ class Alpha158(DataHandler):
                 fit_mask = (dates >= self.fit_start_time) & (dates <= self.fit_end_time)
                 if fit_instruments is not None:
                     fit_mask &= df.index.isin(fit_instruments, level="Instrument")
-                if active is not None:
-                    fit_mask &= active.reindex(df.index).to_numpy()
+                if non_suspended_mask is not None:
+                    fit_mask &= non_suspended_mask.reindex(df.index).to_numpy()
                 fit_df = df.loc[fit_mask]
                 proc.fit(fit_df)
 
@@ -1029,7 +1038,13 @@ class Alpha158(DataHandler):
             if mode == "test" and proc.fields_group == "label":
                 continue
 
-            if isinstance(proc, (CSWinsorize, CSNeutralize)):
+            if isinstance(proc, CSWinsorize):
+                df = proc(
+                    df,
+                    reference_mask=reference_mask,
+                    transform_mask=non_suspended_mask,
+                )
+            elif isinstance(proc, CSNeutralize):
                 df = proc(df, reference_mask=reference_mask)
             else:
                 df = proc(df)
@@ -1074,7 +1089,7 @@ class Alpha158(DataHandler):
                 ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]
             ].sort_index()
         label_df = df.groupby("Instrument", group_keys=False).apply(
-            lambda group: self.extract_instrument_labels(group)
+            lambda group: self.extract_instrument_labels
         )
 
         feature_label_df = pd.merge(

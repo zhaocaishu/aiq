@@ -186,7 +186,9 @@ class CSWinsorize(Processor):
         self.upper_quantile = upper_quantile
         self.exclude_cols = exclude_cols or []
 
-    def __call__(self, df: pd.DataFrame, reference_mask=None) -> pd.DataFrame:
+    def __call__(
+        self, df: pd.DataFrame, reference_mask=None, transform_mask=None
+    ) -> pd.DataFrame:
         # Identify numeric columns to winsorize
         cols = get_group_columns(df, self.fields_group, self.exclude_cols)
 
@@ -198,14 +200,17 @@ class CSWinsorize(Processor):
             )
             if reference.empty:
                 return group
-            # Estimate on daily members; transform all rows to retain history.
+            # Estimate bounds on daily members.
             lower_bounds = reference.quantile(self.lower_quantile)
             upper_bounds = reference.quantile(self.upper_quantile)
             # Clip values to bounds
             return group.clip(lower=lower_bounds, upper=upper_bounds, axis=1)
 
-        # Apply winsorization within each date group
-        df[cols] = df[cols].groupby(level="Date", group_keys=False).apply(winsorize)
+        # Apply bounds to all trading stocks, including non-member history.
+        rows = transform_mask if transform_mask is not None else slice(None)
+        df.loc[rows, cols] = (
+            df.loc[rows, cols].groupby(level="Date", group_keys=False).apply(winsorize)
+        )
         return df
 
 
