@@ -1,4 +1,4 @@
-from typing import List, Optional, Union
+from typing import List, Union
 import pickle
 
 import pandas as pd
@@ -84,6 +84,22 @@ class DataHandler:
 
 class Alpha158(DataHandler):
     LABEL_EXIT_OFFSETS = {"RET_5D": 5}
+
+    # Five-minute bars are timestamped at the end of each interval.
+    HF_BAR_MINUTES = 5
+    HF_MORNING = (9 * 60 + 35, 11 * 60 + 30)
+    HF_AFTERNOON = (13 * 60 + 5, 15 * 60)
+    HF_BARS_PER_DAY = 48
+    HF_MIN_BARS = 20
+    HF_WINDOW_BARS = 6
+
+    HF_TS_FEATURES = [
+        "CS_HF_TAIL_RET",
+        "CS_HF_SIGNED_AMT_IMB",
+        "CS_HF_TAIL_AMT_RATIO",
+    ]
+    HF_MA_WINDOW = 5
+    HF_MA_FEATURES = ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]
 
     def __init__(
         self,
@@ -728,171 +744,137 @@ class Alpha158(DataHandler):
         self.feature_names.extend(industry.columns.tolist())
         return pd.concat([feature_df, industry.astype("float32")], axis=1)
 
-    def _aggregate_daily_hf_features(self, group: pd.DataFrame) -> pd.Series:
-        # Define feature names
-        self.hf_feature_names = [
-            "CS_HF_RV",
-            "CS_HF_SKEW",
-            "CS_HF_KURT",
-            "CS_HF_RV_IMB",
-            "CS_HF_TAIL_RET",
-            "CS_HF_AMIHUD",
-            "CS_HF_SIGNED_AMT_IMB",
-            "CS_HF_TREND_EFF",
-            "CS_HF_TAIL_AMT_RATIO",
-            "CS_HF_OPEN_RET",
-            "CS_HF_OPEN_AMT_RATIO",
-            "CS_HF_UP_VOL_RATIO",
-            "CS_HF_DOWN_VOL_RATIO",
-            "CS_HF_OPEN_RV_RATIO",
-            "CS_HF_TAIL_RV_RATIO",
-        ]
-
-        # Aggregate one trading day's 5-minute bars into daily HF features
+    @classmethod
+    def _aggregate_daily_hf_features(cls, group: pd.DataFrame) -> pd.Series:
+        """Aggregate one trading day's five-minute bars into daily factors."""
         returns = group["Ret_5m"].dropna()
-        amounts = group["AMount"].dropna()
+        day_complete = len(group) == len(returns) == cls.HF_BARS_PER_DAY
 
-        # Insufficient intraday observations are discarded to avoid noisy features.
-        if len(returns) < 20:
-            return pd.Series(np.nan, index=self.hf_feature_names, dtype="float32")
-
-        # Bars use interval-end timestamps: 09:35-10:00 and 14:35-15:00.
-        open_group = group[group["Bar_minute"].between(575, 600)]
-        tail_group = group[group["Bar_minute"].between(875, 900)]
-        open_returns = open_group["Ret_5m"]
-        tail_returns = tail_group["Ret_5m"]
-        open_complete = len(open_group) == 6 and open_returns.notna().all()
-        tail_complete = len(tail_group) == 6 and tail_returns.notna().all()
-        day_complete = len(group) == 48 and len(returns) == 48
-        illiquidity = np.abs(returns) / amounts.replace(0, np.nan)
-
-        # Align amounts with valid intraday returns before computing direction.
-        return_amounts = group.loc[returns.index, "AMount"].fillna(0.0)
-        total_return_amount = return_amounts.sum()
-        total_amount = group["AMount"].fillna(0.0).sum()
-        tail_amount = tail_group["AMount"].fillna(0.0).sum()
-        amount_complete = (
-            day_complete and group["AMount"].notna().all() and total_amount > 0
-        )
-
-        # Compare conditional mean volume with the daily mean, not volume shares.
-        return_volumes = group.loc[returns.index, "Volume"]
-        mean_volume = return_volumes.mean()
-        volume_complete = (
-            day_complete and return_volumes.notna().all() and mean_volume > 0
-        )
-        up_vol_ratio = (
-            return_volumes[returns > 0].mean() / mean_volume
-            if volume_complete
-            else np.nan
-        )
-        down_vol_ratio = (
-            return_volumes[returns < 0].mean() / mean_volume
-            if volume_complete
-            else np.nan
-        )
+        # Realized variance and its directional imbalance.
         squared_returns = returns**2
         realized_variance = squared_returns.sum()
         variance_complete = day_complete and 0 < realized_variance < np.inf
-        # Weight each bar's direction by its share of daily realized variance.
         variance_imbalance = (
             (np.sign(returns) * squared_returns).sum() / realized_variance
             if variance_complete
             else np.nan
         )
 
-        features = [
-            realized_variance,
-            returns.skew(),
-            returns.kurtosis(),
-            variance_imbalance,
-            np.prod(1 + tail_returns) - 1 if tail_complete else np.nan,
-            np.log1p(np.mean(illiquidity) * 1e8),
-            ((np.sign(returns) * return_amounts).sum() / (total_return_amount + 1e-12)),
-            returns.sum() / (returns.abs().sum() + 1e-12),
-            tail_amount / total_amount if amount_complete and tail_complete else np.nan,
-            np.prod(1 + open_returns) - 1 if open_complete else np.nan,
-            (
-                open_group["AMount"].sum() / total_amount
-                if amount_complete and open_complete
+        # Price impact and signed trading value use bars with observable returns.
+        amounts = group.loc[returns.index, "AMount"]
+        illiquidity = returns.abs() / amounts.replace(0, np.nan)
+        amounts = amounts.fillna(0.0)
+        amount_imbalance = (np.sign(returns) * amounts).sum() / (amounts.sum() + 1e-12)
+
+        # Conditional mean volume relative to the full-day mean.
+        volumes = group.loc[returns.index, "Volume"]
+        mean_volume = volumes.mean()
+        volume_complete = day_complete and volumes.notna().all() and mean_volume > 0
+        up_vol_ratio = (
+            volumes[returns > 0].mean() / mean_volume if volume_complete else np.nan
+        )
+        down_vol_ratio = (
+            volumes[returns < 0].mean() / mean_volume if volume_complete else np.nan
+        )
+
+        # Opening and closing half-hours use the full day for amount and variance shares.
+        total_amount = group["AMount"].sum()
+        amount_complete = (
+            day_complete and group["AMount"].notna().all() and total_amount > 0
+        )
+
+        def window_stats(start_minute, end_minute):
+            window = group[group["Bar_minute"].between(start_minute, end_minute)]
+            window_returns = window["Ret_5m"]
+            if len(window) != cls.HF_WINDOW_BARS or window_returns.isna().any():
+                return np.nan, np.nan, np.nan
+
+            window_return = np.prod(1 + window_returns) - 1
+            amount_ratio = (
+                window["AMount"].sum() / total_amount if amount_complete else np.nan
+            )
+            variance_ratio = (
+                (window_returns**2).sum() / realized_variance
+                if variance_complete
                 else np.nan
-            ),
-            up_vol_ratio,
-            down_vol_ratio,
-            (
-                np.sum(open_returns**2) / realized_variance
-                if variance_complete and open_complete
-                else np.nan
-            ),
-            (
-                np.sum(tail_returns**2) / realized_variance
-                if variance_complete and tail_complete
-                else np.nan
-            ),
-        ]
-        return pd.Series(features, index=self.hf_feature_names, dtype="float32")
+            )
+            return window_return, amount_ratio, variance_ratio
+
+        open_ret, open_amt_ratio, open_rv_ratio = window_stats(
+            cls.HF_MORNING[0], 10 * 60
+        )
+        tail_ret, tail_amt_ratio, tail_rv_ratio = window_stats(
+            14 * 60 + 35, cls.HF_AFTERNOON[1]
+        )
+
+        # Preserve the input column order used by existing model checkpoints.
+        features = {
+            "CS_HF_RV": realized_variance,
+            "CS_HF_SKEW": returns.skew(),
+            "CS_HF_KURT": returns.kurtosis(),
+            "CS_HF_RV_IMB": variance_imbalance,
+            "CS_HF_TAIL_RET": tail_ret,
+            "CS_HF_AMIHUD": np.log1p(illiquidity.mean() * 1e8),
+            "CS_HF_SIGNED_AMT_IMB": amount_imbalance,
+            "CS_HF_TAIL_AMT_RATIO": tail_amt_ratio,
+            "CS_HF_OPEN_RET": open_ret,
+            "CS_HF_OPEN_AMT_RATIO": open_amt_ratio,
+            "CS_HF_UP_VOL_RATIO": up_vol_ratio,
+            "CS_HF_DOWN_VOL_RATIO": down_vol_ratio,
+            "CS_HF_OPEN_RV_RATIO": open_rv_ratio,
+            "CS_HF_TAIL_RV_RATIO": tail_rv_ratio,
+        }
+        if len(returns) < cls.HF_MIN_BARS:
+            return pd.Series(index=features.keys(), dtype="float32")
+        return pd.Series(features, dtype="float32")
 
     def extract_hf_features(
         self,
         hf_df: pd.DataFrame,
         timestamp_col: str = "Trade_time",
     ) -> pd.DataFrame:
-        # Extract daily microstructure features from one instrument's intraday bars
-        prepared_df = hf_df.copy()
-        prepared_df[timestamp_col] = pd.to_datetime(prepared_df[timestamp_col])
-        prepared_df["Date"] = prepared_df[timestamp_col].dt.normalize()
-        prepared_df["Bar_minute"] = (
-            prepared_df[timestamp_col].dt.hour * 60
-            + prepared_df[timestamp_col].dt.minute
-        )
+        """Prepare intraday returns and aggregate one instrument by trading day."""
+        bars = hf_df.copy()
+        bars[timestamp_col] = pd.to_datetime(bars[timestamp_col])
+        bars = bars.sort_values(timestamp_col, ignore_index=True)
+        timestamp = bars[timestamp_col]
+        bars["Date"] = timestamp.dt.normalize()
+        minute = timestamp.dt.hour * 60 + timestamp.dt.minute
+        bars["Bar_minute"] = minute
 
-        # Sorting must precede pct_change so returns remain strictly intraday.
-        prepared_df = prepared_df.sort_values(timestamp_col)
-        prepared_df["Ret_5m"] = prepared_df.groupby("Date")["Close"].pct_change(
-            fill_method=None
+        # Only the lunch break may separate consecutive five-minute bars.
+        daily = bars.groupby("Date")
+        previous_minute = daily["Bar_minute"].shift()
+        regular = (
+            minute.between(*self.HF_MORNING) | minute.between(*self.HF_AFTERNOON)
+        ) & minute.mod(self.HF_BAR_MINUTES).eq(0)
+        consecutive = minute.sub(previous_minute).eq(self.HF_BAR_MINUTES)
+        after_lunch = minute.eq(self.HF_AFTERNOON[0]) & previous_minute.eq(
+            self.HF_MORNING[1]
         )
-        previous_minute = prepared_df.groupby("Date")["Bar_minute"].shift()
-        minute = prepared_df["Bar_minute"]
-        regular_bar = (
-            minute.between(575, 690) | minute.between(785, 900)
-        ) & minute.mod(5).eq(0)
-        # Bridge the lunch break, but never treat a missing bar as a 5-minute return.
-        consecutive = minute.sub(previous_minute).eq(5) | (
-            minute.eq(785) & previous_minute.eq(690)
-        )
-        prepared_df["Ret_5m"] = prepared_df["Ret_5m"].where(regular_bar & consecutive)
+        returns = daily["Close"].pct_change(fill_method=None)
+        returns = returns.where(regular & (consecutive | after_lunch))
 
-        # Include 09:30-09:35 from its own open, without adding an overnight return.
-        opening_bar = minute.eq(575) & prepared_df.groupby("Date").cumcount().eq(0)
-        prepared_df.loc[opening_bar, "Ret_5m"] = (
-            prepared_df.loc[opening_bar, "Close"] / prepared_df.loc[opening_bar, "Open"]
-            - 1
+        # The first bar starts at the day's open and excludes overnight returns.
+        opening_bar = minute.eq(self.HF_MORNING[0]) & daily.cumcount().eq(0)
+        returns.loc[opening_bar] = (
+            bars.loc[opening_bar, "Close"] / bars.loc[opening_bar, "Open"] - 1
         )
-        prepared_df["Ret_5m"] = prepared_df["Ret_5m"].astype("float32")
+        bars["Ret_5m"] = returns.astype("float32")
 
-        daily_feature_df = (
-            prepared_df.groupby("Date")
-            .apply(self._aggregate_daily_hf_features)
-            .reset_index()
+        daily_features = daily[["Bar_minute", "Ret_5m", "AMount", "Volume"]].apply(
+            self._aggregate_daily_hf_features
         )
-        daily_feature_df["Instrument"] = prepared_df["Instrument"].iloc[0]
-
-        feature_columns = [
-            column
-            for column in daily_feature_df.columns
-            if column not in ["Date", "Instrument"]
-        ]
-        return daily_feature_df.dropna(
-            how="all",
-            subset=feature_columns,
-        )
+        self.hf_feature_names = daily_features.columns.tolist()
+        daily_features = daily_features.reset_index()
+        daily_features["Instrument"] = bars["Instrument"].iloc[0]
+        return daily_features.dropna(how="all", subset=self.hf_feature_names)
 
     def _merge_hf_features(self, feature_df: pd.DataFrame) -> pd.DataFrame:
-        """Load, aggregate and merge HF features for all configured instruments."""
-        daily_feature_frames: List[pd.DataFrame] = []
-
+        """Align intraday factors to daily quotes, then build sequences and means."""
+        frames = []
         for instrument in feature_df["Instrument"].unique():
-            hf_df = DataLoader.load_instrument_features(
+            bars = DataLoader.load_instrument_features(
                 data_dir=self.data_dir,
                 instrument=instrument,
                 timestamp_col="Trade_time",
@@ -900,60 +882,39 @@ class Alpha158(DataHandler):
                 end_time=self.end_time,
                 freq="5min",
             )
-
-            if hf_df is None or hf_df.empty:
+            if bars is None or bars.empty:
                 raise ValueError(
                     f"{instrument}: 在 [{self.start_time}, {self.end_time}] "
                     "内缺少5分钟数据"
                 )
 
-            daily_feature_df = self.extract_hf_features(
-                hf_df,
-                timestamp_col="Trade_time",
-            )
-
-            if daily_feature_df.empty:
+            daily = self.extract_hf_features(bars)
+            if daily.empty:
                 raise ValueError(f"{instrument}: 分钟数据无法生成有效的日级高频特征")
+            frames.append(daily)
 
-            daily_feature_frames.append(daily_feature_df)
-
-        hf_feature_df = pd.concat(daily_feature_frames, ignore_index=True)
-        hf_feature_df["Date"] = hf_feature_df["Date"].dt.strftime("%Y-%m-%d")
-
-        self.feature_names.extend(
-            feature_name
-            for feature_name in self.hf_feature_names
-            if feature_name not in self.feature_names
-        )
-
-        feature_df = pd.merge(
-            feature_df,
-            hf_feature_df,
-            on=["Date", "Instrument"],
-            how="left",
-        ).sort_values(["Instrument", "Date"])
+        hf = pd.concat(frames, ignore_index=True)
+        hf["Date"] = hf["Date"].dt.strftime("%Y-%m-%d")
+        feature_df = feature_df.merge(hf, on=["Date", "Instrument"], how="left")
+        feature_df = feature_df.sort_values(["Instrument", "Date"])
         feature_df.loc[feature_df["Is_suspend"].eq(1), self.hf_feature_names] = np.nan
+        self.feature_names.extend(self.hf_feature_names)
 
-        # Track the persistence of intraday direction and tail participation.
-        for name in [
-            "CS_HF_TAIL_RET",
-            "CS_HF_SIGNED_AMT_IMB",
-            "CS_HF_TAIL_AMT_RATIO",
-        ]:
+        for name in self.HF_TS_FEATURES:
             ts_name = "TS_" + name[3:]
             feature_df[ts_name] = feature_df[name]
             self.feature_names.append(ts_name)
 
-        # Aggregate raw signals on the aligned calendar before preprocessing.
-        for name in ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]:
-            mean_name = name + "_MA5"
-            feature_df[mean_name] = (
-                feature_df.groupby("Instrument")[name]
-                .transform(lambda values: values.rolling(5, min_periods=5).mean())
-                .astype("float32")
-            )
-            self.feature_names.append(mean_name)
-
+        # A suspended or missing day invalidates the full rolling window.
+        window = self.HF_MA_WINDOW
+        means = (
+            feature_df.groupby("Instrument")[self.HF_MA_FEATURES]
+            .transform(lambda values: values.rolling(window, min_periods=window).mean())
+            .astype("float32")
+            .add_suffix(f"_MA{window}")
+        )
+        feature_df[means.columns] = means
+        self.feature_names.extend(means.columns)
         return feature_df
 
     def extract_instrument_labels(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -1092,12 +1053,8 @@ class Alpha158(DataHandler):
             self.extract_instrument_features
         )
         industry_feature_offset = len(self.feature_names)
-        hf = None
         if self.use_hf_features:
             feature_df = self._merge_hf_features(feature_df)
-            hf = feature_df.set_index(["Date", "Instrument"])[
-                ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]
-            ].sort_index()
         label_df = df.groupby("Instrument", group_keys=False).apply(
             self.extract_instrument_labels
         )
@@ -1117,7 +1074,6 @@ class Alpha158(DataHandler):
             "quote_index": quote_index,
             "turnover": turnover,
             "daily": daily,
-            "hf": hf,
         }
 
     def _get_quote_bounds(self, quotes: pd.DataFrame) -> pd.DataFrame:
@@ -1193,36 +1149,15 @@ class Alpha158(DataHandler):
         overlap = feature_df.index.intersection(repaired.index)
         base_names = raw_data["feature_names"][: raw_data["industry_feature_offset"]]
         feature_df.loc[overlap, base_names] = repaired.loc[overlap, base_names]
-        return feature_df
 
-    def _restart_hf_means(
-        self,
-        feature_df: pd.DataFrame,
-        hf: Optional[pd.DataFrame],
-        quote_bounds: pd.DataFrame,
-    ) -> pd.DataFrame:
-        """Restart the first five HF rolling means using the full HF source."""
-        # HF aggregation itself is reusable; only the first five rolling means
-        # can retain observations preceding the first row in this window.
-        # Use the complete HF source, even if prediction factors were sliced to
-        # just a short sequence context by the caller.
-        if hf is None or hf.empty:
-            return feature_df
-
-        hf = self._select_instrument_window(hf, quote_bounds)
-        initial = hf.groupby(level="Instrument").head(5)
-        overlap = feature_df.index.intersection(initial.index)
-        if overlap.empty:
-            return feature_df
-
-        for name in ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]:
-            mean_name = name + "_MA5"
-            values = initial.groupby(level="Instrument")[name].transform(
-                lambda group: group.rolling(5, min_periods=5).mean()
-            )
-            feature_df.loc[overlap, mean_name] = values.reindex(overlap).astype(
-                "float32"
-            )
+        # A cached HF mean is valid once its lookback fits inside the window.
+        # Count from each stock's first row before slicing the prediction period.
+        if self.use_hf_features:
+            window = self.HF_MA_WINDOW
+            warmup = repaired.groupby(level="Instrument").head(window - 1)
+            rows = feature_df.index.intersection(warmup.index)
+            mean_columns = [f"{name}_MA{window}" for name in self.HF_MA_FEATURES]
+            feature_df.loc[rows, mean_columns] = np.nan
         return feature_df
 
     def _restart_turnover_ema(
@@ -1257,9 +1192,6 @@ class Alpha158(DataHandler):
         )
         feature_label_df = self._restart_daily_features(
             feature_label_df, raw_data, quote_bounds, quotes
-        )
-        feature_label_df = self._restart_hf_means(
-            feature_label_df, raw_data.get("hf"), quote_bounds
         )
         feature_label_df = self._restart_turnover_ema(
             feature_label_df, raw_data["turnover"], quote_bounds

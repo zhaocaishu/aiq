@@ -32,6 +32,7 @@ data_handler:
             - "CS_RET_STD20$"
             - "CS_LOG_AMT20$"
             - "CS_HF_RV$"
+            - "CS_HF_AMIHUD$"
 dataset:
   class: CSDataset
   module_path: aiq.dataset.dataset
