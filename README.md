@@ -180,6 +180,8 @@ python3 tools/eval.py \
 | `MeanReturn` | 预测 TopK 中标签可观测股票的等权平均收益 |
 | `IndexExcessReturn` | TopK 标签收益相对同期指数基准的超额收益 |
 | `PoolExcessReturn` | TopK 标签收益相对当日有效预测池等权收益的超额收益 |
+| `MeanReturnShortfall` | 相对收益阈值的平均缺口（一阶下偏矩）。TopK 中每只股票低于阈值的差额按正数计，达到阈值的股票计零，对组内所有可观测标签取平均。越低越好。阈值由 `evaluator.kwargs.downside_threshold` 指定，默认 `-0.05`（−5%） |
+| `MeanReturnSpread` | 组间平均收益差，取预测前 K 名的平均收益减去第 K+1 至 2K 名的平均收益。两组均先按分数选定，各自对可观测标签等权。候选不足 2K 或任一组标签全部缺失时，该日不参与平均 |
 | `LabelCoverage` | 已选 TopK 中标签可观测的比例 |
 | `Q1` ～ `Q10` | 从最低预测分到最高预测分的十分组收益；同分股票保持同组 |
 | `Q10-Q1` | 每日最高分组与最低分组收益差的均值 |

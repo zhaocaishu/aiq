@@ -30,6 +30,7 @@ class Evaluator:
         top_k: int = 30,
         logger: logging.Logger = None,
         risk_analysis: bool = True,
+        downside_threshold: float = -0.05,
     ):
         self.data_dir = data_dir
         self.start_time = start_time
@@ -43,6 +44,9 @@ class Evaluator:
         self.pred_col = pred_col
         self.label_col = label_col
         self.top_k = top_k
+        if not -1.0 <= downside_threshold <= 0.0:
+            raise ValueError("downside_threshold must be between -1 and 0")
+        self.downside_threshold = downside_threshold
         self.risk_analysis = risk_analysis
         self.risk_evaluator = RiskEvaluator(
             top_k=top_k,
@@ -217,11 +221,14 @@ class Evaluator:
     def _compute_topk_stats(self, group: pd.DataFrame) -> dict:
         """Select before filtering labels; report statistics on observed labels."""
         k = self.top_k
-        top_pred = group.nlargest(k, self.pred_col)
+        ranked_pred = group.sort_values(self.pred_col, ascending=False, kind="stable")
+        top_pred = ranked_pred.iloc[:k]
         observed = top_pred.loc[np.isfinite(top_pred[self.label_col])]
         reference = group.loc[np.isfinite(group[self.label_col])]
         stats = {
             f"PoolExcessReturn@Top{k}": np.nan,
+            f"MeanReturnShortfall@Top{k}": np.nan,
+            f"MeanReturnSpread@Top{k}": np.nan,
             f"IndexExcessReturn@Top{k}": np.nan,
             f"MeanReturn@Top{k}": np.nan,
             f"WinRate@Top{k}": np.nan,
@@ -238,6 +245,14 @@ class Evaluator:
         stats[f"MeanReturn@Top{k}"] = top_return
         # The pool baseline includes only the day's stocks with finite signals.
         stats[f"PoolExcessReturn@Top{k}"] = top_return - reference[self.label_col].mean()
+        stats[f"MeanReturnShortfall@Top{k}"] = (
+            (self.downside_threshold - observed[self.label_col]).clip(lower=0).mean()
+        )
+        if len(ranked_pred) >= 2 * k:
+            next_returns = ranked_pred[self.label_col].iloc[k : 2 * k]
+            stats[f"MeanReturnSpread@Top{k}"] = (
+                top_return - next_returns[np.isfinite(next_returns)].mean()
+            )
 
         benchmark_observed = observed.loc[np.isfinite(observed["BENCH_RET_5D"])]
         stats[f"IndexExcessReturn@Top{k}"] = (
@@ -398,6 +413,10 @@ class Evaluator:
             f"### Top{self.top_k} 选股表现\n\n{topk_table}",
             f"PoolExcessReturn 相对当日有效预测池，IndexExcessReturn 相对指数 {self.benchmark}。"
             "LabelCoverage 为入选股票的标签覆盖率，收益仅统计标签可观测的股票。",
+            f"MeanReturnShortfall 为入选股票相对 {self.downside_threshold:.2%} 收益阈值的平均缺口。"
+            "达到阈值的股票计零，按组内全部可观测标签取平均，越低越好。"
+            f"MeanReturnSpread 为前 {self.top_k} 名减去第 {self.top_k + 1}–{2 * self.top_k} 名"
+            "的等权平均收益差，越高表示头部筛选带来的收益越多。",
             f"### 排序能力\n\n{rank_table}\n\nRankICIR 未年化。",
             f"### 十分组收益\n\n{quantile_table}\n\nQ1 预测分最低，Q10 最高。Days 为有效日期数。",
             f"### 月度 RankIC\n\n{monthly_table}",
