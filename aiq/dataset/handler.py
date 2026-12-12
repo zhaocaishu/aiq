@@ -182,6 +182,8 @@ class Alpha158(DataHandler):
 
         aligned["Instrument"] = instrument
         aligned["Is_suspend"] = suspension_mask.astype(np.int8)
+        if "Is_st" not in aligned:
+            aligned["Is_st"] = 0
 
         # Use the last observable close as the unchanged reference price during
         # suspension. This preserves a fixed market-calendar horizon.
@@ -640,7 +642,7 @@ class Alpha158(DataHandler):
         # Concat features
         feature_df = pd.concat(
             [
-                df[["Instrument", "Date", "Is_suspend"]],
+                df[["Instrument", "Date", "Is_suspend", "Is_st"]],
                 pd.concat(
                     [
                         features[i].rename(feature_names[i])
@@ -694,13 +696,14 @@ class Alpha158(DataHandler):
             (returns_5d > 0).astype(float).where(returns_5d.notna())
         )
 
-        non_suspended_mask = feature_df["Is_suspend"].eq(0)
-        reference_mask = non_suspended_mask
+        reference_mask = feature_df["Is_suspend"].eq(0)
+        if "Is_st" in feature_df:
+            reference_mask &= feature_df["Is_st"].eq(0).fillna(False)
         if self.instruments_d is not None:
             universe_mask = pd.MultiIndex.from_frame(
                 feature_df[["Instrument", "Date"]]
             ).isin(self.instruments_d)
-            reference_mask = non_suspended_mask & universe_mask
+            reference_mask &= universe_mask
         reference = values.where(reference_mask, axis=0)
 
         # Exclude the stock itself; require at least two valid industry peers.
@@ -998,23 +1001,26 @@ class Alpha158(DataHandler):
         mode: str = "train",
     ) -> pd.DataFrame:
         suspended = df.pop("Is_suspend") if "Is_suspend" in df else None
+        is_st = df.pop("Is_st") if "Is_st" in df else None
         column_tuples = [("feature", feature_name) for feature_name in feature_names]
         if label_names:
             column_tuples.extend([("label", label_name) for label_name in label_names])
         df.columns = pd.MultiIndex.from_tuples(column_tuples)
 
         non_suspended_mask = suspended.eq(0) if suspended is not None else None
-        reference_mask = non_suspended_mask
+        valid_mask = None
+        if "Instrument" in df.index.names:
+            valid_mask = pd.Series(True, index=df.index)
+            if non_suspended_mask is not None:
+                valid_mask &= non_suspended_mask.fillna(False)
+            if is_st is not None:
+                valid_mask &= is_st.eq(0).fillna(False)
+
+        reference_mask = valid_mask
         fit_instruments = None
-        if self.instruments_d is not None and "Instrument" in df.index.names:
-            universe_mask = pd.Series(
-                df.index.swaplevel().isin(self.instruments_d), index=df.index
-            )
-            reference_mask = (
-                universe_mask
-                if non_suspended_mask is None
-                else non_suspended_mask & universe_mask
-            )
+        if self.instruments_d is not None and valid_mask is not None:
+            universe_mask = df.index.swaplevel().isin(self.instruments_d)
+            reference_mask = valid_mask & universe_mask
             if mode == "train" and processors:
                 # Keep the history of all stocks known by the fit cutoff.
                 fit_instruments = {
@@ -1029,8 +1035,10 @@ class Alpha158(DataHandler):
                 fit_mask = (dates >= self.fit_start_time) & (dates <= self.fit_end_time)
                 if fit_instruments is not None:
                     fit_mask &= df.index.isin(fit_instruments, level="Instrument")
-                if non_suspended_mask is not None:
-                    fit_mask &= non_suspended_mask.reindex(df.index).to_numpy()
+                if valid_mask is not None:
+                    fit_mask &= valid_mask.reindex(df.index).to_numpy(
+                        dtype=bool, na_value=False
+                    )
                 fit_df = df.loc[fit_mask]
                 proc.fit(fit_df)
 
@@ -1052,6 +1060,8 @@ class Alpha158(DataHandler):
         df.columns = df.columns.droplevel()
         if suspended is not None:
             df["Is_suspend"] = suspended
+        if is_st is not None:
+            df["Is_st"] = is_st
         return df
 
     def fetch_data(self) -> dict:
@@ -1089,7 +1099,7 @@ class Alpha158(DataHandler):
                 ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]
             ].sort_index()
         label_df = df.groupby("Instrument", group_keys=False).apply(
-            lambda group: self.extract_instrument_labels
+            self.extract_instrument_labels
         )
 
         feature_label_df = pd.merge(
@@ -1193,7 +1203,7 @@ class Alpha158(DataHandler):
     ) -> pd.DataFrame:
         """Restart the first five HF rolling means using the full HF source."""
         # HF aggregation itself is reusable; only the first five rolling means
-        # can retain observations preceding this window's first eligible row.
+        # can retain observations preceding the first row in this window.
         # Use the complete HF source, even if prediction factors were sliced to
         # just a short sequence context by the caller.
         if hf is None or hf.empty:
@@ -1266,7 +1276,7 @@ class Alpha158(DataHandler):
             + list(raw_data["feature_names"][offset:])
         )
         feature_label_df = feature_label_df.set_index(["Date", "Instrument"])[
-            self.feature_names + self.label_names + ["Is_suspend"]
+            self.feature_names + self.label_names + ["Is_suspend", "Is_st"]
         ].sort_index()
 
         # Cached forward returns must not reveal quotations beyond this

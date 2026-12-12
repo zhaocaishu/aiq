@@ -49,7 +49,7 @@ class Dataset(torch.utils.data.Dataset):
 
 
 class CSDataset(Dataset):
-    """Tabular inputs matching PPNet's daily CS features and eligible stocks."""
+    """Tabular inputs matching PPNet's daily CS features and sample selection."""
 
     def __init__(
         self,
@@ -76,10 +76,11 @@ class CSDataset(Dataset):
         window = data.loc[start:end]
         members = DataLoader.load_instruments(data_dir, universe, start, end)
         member_index = pd.MultiIndex.from_frame(members[["Date", "Instrument"]])
-        eligible = (history >= seq_len - 1) & window.index.isin(member_index)
-        if "Is_suspend" in window:
-            eligible &= window["Is_suspend"].eq(0)
-        self.data = window.loc[eligible, self.feature_names + self.label_names].copy()
+        valid_mask = (history >= seq_len - 1) & window.index.isin(member_index)
+        for column in ("Is_suspend", "Is_st"):
+            if column in window:
+                valid_mask &= window[column].eq(0).fillna(False)
+        self.data = window.loc[valid_mask, self.feature_names + self.label_names].copy()
 
         cs = slice(0, len(self.feature_names))
         for rows in self.data.groupby(level="Date", sort=False).indices.values():
@@ -230,13 +231,17 @@ class TSDataset(Dataset):
 
         # Group valid slices by date
         daily_slices = defaultdict(list)
-        suspended = (
-            self.data["Is_suspend"].to_numpy() if "Is_suspend" in self.data else None
-        )
+        valid_mask = np.ones(len(self.data), dtype=bool)
+        for column in ("Is_suspend", "Is_st"):
+            if column in self.data:
+                valid_mask &= self.data[column].eq(0).to_numpy(
+                    dtype=bool, na_value=False
+                )
+
         for i, (instrument, date) in enumerate(self._index):
             if not self._in_segment_and_pool(instrument, date):
                 continue
-            if suspended is not None and suspended[i]:
+            if not valid_mask[i]:
                 continue
 
             # Ensure slice has exact sequence length

@@ -233,6 +233,10 @@ class TopKDropoutBacktester(BaseBacktester):
             if not pd.api.types.is_bool_dtype(df[self.universe_col]):
                 raise ValueError(f"每日股票池标记列必须为布尔类型: {self.universe_col}")
             df[self.universe_col] = df[self.universe_col].fillna(False)
+        # Exclude ST signals before lagging scores. Recheck status on the buy date.
+        if "Is_st" in df:
+            df["Is_st"] = df["Is_st"].ne(0).fillna(True)
+            df.loc[df["Is_st"], self.score_col] = np.nan
         df[self.date_col] = pd.to_datetime(df[self.date_col]).dt.strftime("%Y-%m-%d")
         full_calendar = sorted(
             set(pd.to_datetime(self.trading_calendar).strftime("%Y-%m-%d"))
@@ -335,12 +339,11 @@ class TopKDropoutBacktester(BaseBacktester):
                     return False
                 if not self._valid_price(row.get(self.adj_factor_col)):
                     return False
-                if (
-                    direction == Order.BUY
-                    and self.universe_col is not None
-                    and not row[self.universe_col]
-                ):
-                    return False
+                if direction == Order.BUY:
+                    if self.universe_col is not None and not row[self.universe_col]:
+                        return False
+                    if row.get("Is_st", False):
+                        return False
                 return exchange.is_stock_tradable(
                     stock_id=inst_id,
                     price_col="Close",

@@ -157,6 +157,8 @@ class Evaluator:
             date, instrument = inst_features.loc[invalid_vwap, key_cols].iloc[0]
             raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
         inst_features["VWAP"] = vwap
+        if "Is_st" not in inst_features:
+            inst_features["Is_st"] = 0
         inst_features = inst_features[
             [
                 self.date_col,
@@ -168,6 +170,7 @@ class Evaluator:
                 "Low",
                 "VWAP",
                 "Adj_factor",
+                "Is_st",
             ]
         ]
 
@@ -244,7 +247,9 @@ class Evaluator:
         top_return = observed[self.label_col].mean()
         stats[f"MeanReturn@Top{k}"] = top_return
         # The pool baseline includes only the day's stocks with finite signals.
-        stats[f"PoolExcessReturn@Top{k}"] = top_return - reference[self.label_col].mean()
+        stats[f"PoolExcessReturn@Top{k}"] = (
+            top_return - reference[self.label_col].mean()
+        )
         stats[f"MeanReturnShortfall@Top{k}"] = (
             (self.downside_threshold - observed[self.label_col]).clip(lower=0).mean()
         )
@@ -313,7 +318,9 @@ class Evaluator:
         # Only the current universe participates in signal diagnostics. Keep
         # all quotes, including missing signals, for portfolio valuation.
         # Each metric handles missing labels after determining its membership.
-        metric_mask = df["IN_UNIVERSE"] & np.isfinite(df[self.pred_col])
+        metric_mask = (
+            df["IN_UNIVERSE"] & df["Is_st"].eq(0) & np.isfinite(df[self.pred_col])
+        )
         metric_df = df.loc[metric_mask].copy()
         self.risk_results = (
             self.risk_evaluator.evaluate(metric_df) if self.risk_analysis else None
@@ -426,6 +433,10 @@ class Evaluator:
                 ["### 风险诊断", self.risk_evaluator.format_report(self.risk_results)]
             )
         sections.extend(
-            ["## 策略回测", "基于模拟持仓和成交记录，收益已扣除交易费用。", portfolio_table]
+            [
+                "## 策略回测",
+                "基于模拟持仓和成交记录，收益已扣除交易费用。",
+                portfolio_table,
+            ]
         )
         return "\n\n".join(sections)
