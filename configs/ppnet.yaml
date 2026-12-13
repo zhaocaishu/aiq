@@ -91,7 +91,10 @@ model:
     num_labels: 1
     epochs: 100
     batch_size: 1
+    train_stride: 5
+    sampler_seed: 42
     warmup_steps: 500
+    lr_scheduler_type: "cosine"
     learning_rate: 2e-5
     criterion_name: "Hybrid"
     early_stopping_patience: 10
