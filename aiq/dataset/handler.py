@@ -1,4 +1,4 @@
-from typing import List, Union
+from typing import List, Optional, Union
 import pickle
 
 import pandas as pd
@@ -85,6 +85,36 @@ class DataHandler:
 class Alpha158(DataHandler):
     LABEL_EXIT_OFFSETS = {"RET_5D": 5}
 
+    PRICE_COLUMNS = ["Open", "High", "Low", "Close", "Pre_Close"]
+    ZERO_FILL_COLUMNS = [
+        "Change",
+        "Pct_Chg",
+        "Volume",
+        "AMount",
+        "Turnover_rate",
+        "Turnover_rate_f",
+        "Volume_ratio",
+    ]
+    MONEY_FLOW_COLUMNS = ["Mfd_inflow_vol_ratio", "Mfd_large_amount_ratio"]
+    FORWARD_FILL_COLUMNS = [
+        "Adj_factor",
+        "Pe",
+        "Pe_ttm",
+        "Pb",
+        "Ps",
+        "Ps_ttm",
+        "Dv_ratio",
+        "Dv_ttm",
+        "Total_share",
+        "Float_share",
+        "Free_share",
+        "Total_mv",
+        "Circ_mv",
+        "Ind_class_l1",
+        "Ind_class_l2",
+        "List_date",
+    ]
+
     # Five-minute bars are timestamped at the end of each interval.
     HF_BAR_MINUTES = 5
     HF_MORNING = (9 * 60 + 35, 11 * 60 + 30)
@@ -124,27 +154,18 @@ class Alpha158(DataHandler):
             processors,
         )
 
-        self.label_names = list(self.LABEL_EXIT_OFFSETS)
         self.use_hf_features = use_hf_features
         self.hf_feature_names = []
+        self.label_names = list(self.LABEL_EXIT_OFFSETS)
 
     def _get_calendar_index(self) -> pd.DatetimeIndex:
         """Return a normalized, unique and sorted trading calendar."""
-        calendar = self.calendar
-
-        if isinstance(calendar, pd.DataFrame):
-            if "Date" not in calendar.columns:
-                raise ValueError("Trading calendar DataFrame must contain 'Date'.")
-            calendar = calendar["Date"]
-
-        calendar_index = pd.DatetimeIndex(pd.to_datetime(calendar, errors="coerce"))
-        calendar_index = calendar_index[~calendar_index.isna()]
-        calendar_index = calendar_index.normalize().unique().sort_values()
-
-        if len(calendar_index) == 0:
+        calendar = pd.DatetimeIndex(pd.to_datetime(self.calendar, errors="coerce"))
+        calendar = calendar.dropna().normalize().unique().sort_values()
+        if calendar.empty:
             raise ValueError("Trading calendar is empty.")
 
-        return calendar_index
+        return calendar
 
     def _align_instrument_to_calendar(
         self,
@@ -161,10 +182,6 @@ class Alpha158(DataHandler):
         ``Pre_Close``, set price changes and trading activity to zero, and
         forward-fill adjustment factors, fundamentals, and industry codes.
         """
-        if df.empty:
-            return df
-
-        instrument = df["Instrument"].iloc[0]
         aligned = df.copy()
         aligned["Date"] = pd.to_datetime(
             aligned["Date"], errors="coerce"
@@ -191,76 +208,22 @@ class Alpha158(DataHandler):
         original_dates = aligned.index
         aligned = aligned.reindex(instrument_calendar)
         suspension_mask = ~aligned.index.isin(original_dates)
-        if "Is_suspend" in aligned:
-            suspension_mask |= (
-                aligned["Is_suspend"].eq(1).to_numpy(dtype=bool, na_value=False)
-            )
-
-        aligned["Instrument"] = instrument
+        suspension_mask |= (
+            aligned["Is_suspend"].eq(1).to_numpy(dtype=bool, na_value=False)
+        )
+        aligned["Instrument"] = df["Instrument"].iloc[0]
         aligned["Is_suspend"] = suspension_mask.astype(np.int8)
-        if "Is_st" not in aligned:
-            aligned["Is_st"] = 0
 
-        # Use the last observable close as the unchanged reference price during
-        # suspension. This preserves a fixed market-calendar horizon.
         previous_close = aligned["Close"].mask(suspension_mask).ffill()
-        for column in ["Open", "High", "Low", "Close", "Pre_Close"]:
-            if column in aligned.columns:
-                aligned.loc[suspension_mask, column] = previous_close.loc[
-                    suspension_mask
-                ]
+        for column in self.PRICE_COLUMNS:
+            aligned.loc[suspension_mask, column] = previous_close.loc[suspension_mask]
 
-        # A suspension day has no actual transaction.
-        zero_fill_columns = [
-            "Change",
-            "Pct_Chg",
-            "Volume",
-            "AMount",
-            "Turnover_rate",
-            "Turnover_rate_f",
-            "Volume_ratio",
+        aligned.loc[suspension_mask, self.ZERO_FILL_COLUMNS] = 0.0
+        aligned.loc[suspension_mask, self.MONEY_FLOW_COLUMNS] = np.nan
+        forward_filled = aligned[self.FORWARD_FILL_COLUMNS].ffill()
+        aligned.loc[suspension_mask, self.FORWARD_FILL_COLUMNS] = forward_filled.loc[
+            suspension_mask
         ]
-        for column in zero_fill_columns:
-            if column in aligned.columns:
-                aligned.loc[suspension_mask, column] = 0.0
-
-        # Money flow ratios are undefined without trading.
-        for column in ["Mfd_inflow_vol_ratio", "Mfd_large_amount_ratio"]:
-            if column in aligned.columns:
-                aligned.loc[suspension_mask, column] = np.nan
-
-        # Only use information already known at that time. Backward filling is
-        # intentionally avoided to prevent future information leakage.
-        forward_fill_columns = [
-            "Adj_factor",
-            "Pe",
-            "Pe_ttm",
-            "Pb",
-            "Ps",
-            "Ps_ttm",
-            "Dv_ratio",
-            "Dv_ttm",
-            "Total_share",
-            "Float_share",
-            "Free_share",
-            "Total_mv",
-            "Circ_mv",
-            "Ind_class_l1",
-            "Ind_class_l2",
-            "List_date",
-        ]
-        existing_forward_fill_columns = [
-            column for column in forward_fill_columns if column in aligned.columns
-        ]
-        if existing_forward_fill_columns:
-            forward_filled = aligned[existing_forward_fill_columns].ffill()
-            aligned.loc[
-                suspension_mask,
-                existing_forward_fill_columns,
-            ] = forward_filled.loc[
-                suspension_mask,
-                existing_forward_fill_columns,
-            ]
 
         aligned.index.name = "Date"
         aligned = aligned.reset_index()
@@ -272,7 +235,16 @@ class Alpha158(DataHandler):
         if df.empty:
             return df
 
-        required_columns = {"Date", "Instrument", "Close"}
+        required_columns = {
+            "Date",
+            "Instrument",
+            "Is_suspend",
+            "Is_st",
+            *self.PRICE_COLUMNS,
+            *self.ZERO_FILL_COLUMNS,
+            *self.MONEY_FLOW_COLUMNS,
+            *self.FORWARD_FILL_COLUMNS,
+        }
         missing_columns = required_columns - set(df.columns)
         if missing_columns:
             raise ValueError(
@@ -691,12 +663,9 @@ class Alpha158(DataHandler):
         self.feature_names.append(mean_name)
 
         # 根据List_date过滤上市前3个月的数据
-        if "List_date" in df.columns:
-            list_date = pd.to_datetime(df["List_date"].iloc[0])
-            min_date = list_date + pd.DateOffset(months=3)
-            feature_df = feature_df[pd.to_datetime(feature_df["Date"]) >= min_date]
-
-        return feature_df
+        list_date = pd.to_datetime(df["List_date"].iloc[0])
+        min_date = list_date + pd.DateOffset(months=3)
+        return feature_df[pd.to_datetime(feature_df["Date"]) >= min_date]
 
     def _merge_industry_features(self, feature_df: pd.DataFrame) -> pd.DataFrame:
         # Use unprocessed returns and the industry classification on each date.
@@ -713,8 +682,7 @@ class Alpha158(DataHandler):
         )
 
         reference_mask = feature_df["Is_suspend"].eq(0)
-        if "Is_st" in feature_df:
-            reference_mask &= feature_df["Is_st"].eq(0).fillna(False)
+        reference_mask &= feature_df["Is_st"].eq(0).fillna(False)
         if self.instruments_d is not None:
             universe_mask = pd.MultiIndex.from_frame(
                 feature_df[["Instrument", "Date"]]
@@ -959,48 +927,27 @@ class Alpha158(DataHandler):
         feature_names: List[str] = [],
         label_names: List[str] = [],
         processors: List[Processor] = [],
+        fit_mask: Optional[pd.Series] = None,
+        reference_mask: Optional[pd.Series] = None,
+        transform_mask: Optional[pd.Series] = None,
         mode: str = "train",
     ) -> pd.DataFrame:
-        suspended = df.pop("Is_suspend") if "Is_suspend" in df else None
-        is_st = df.pop("Is_st") if "Is_st" in df else None
+        """Fit processors within the training window and apply them in order."""
         column_tuples = [("feature", feature_name) for feature_name in feature_names]
-        if label_names:
-            column_tuples.extend([("label", label_name) for label_name in label_names])
+        column_tuples.extend(("label", label_name) for label_name in label_names)
         df.columns = pd.MultiIndex.from_tuples(column_tuples)
-
-        non_suspended_mask = suspended.eq(0) if suspended is not None else None
-        valid_mask = None
-        if "Instrument" in df.index.names:
-            valid_mask = pd.Series(True, index=df.index)
-            if non_suspended_mask is not None:
-                valid_mask &= non_suspended_mask.fillna(False)
-            if is_st is not None:
-                valid_mask &= is_st.eq(0).fillna(False)
-
-        reference_mask = valid_mask
-        fit_instruments = None
-        if self.instruments_d is not None and valid_mask is not None:
-            universe_mask = df.index.swaplevel().isin(self.instruments_d)
-            reference_mask = valid_mask & universe_mask
-            if mode == "train" and processors:
-                # Keep the history of all stocks known by the fit cutoff.
-                fit_instruments = {
-                    code
-                    for code, date in self.instruments_d
-                    if date <= self.fit_end_time
-                }
 
         for proc in processors:
             if mode == "train":
                 dates = df.index.get_level_values("Date")
-                fit_mask = (dates >= self.fit_start_time) & (dates <= self.fit_end_time)
-                if fit_instruments is not None:
-                    fit_mask &= df.index.isin(fit_instruments, level="Instrument")
-                if valid_mask is not None:
-                    fit_mask &= valid_mask.reindex(df.index).to_numpy(
+                train_mask = (dates >= self.fit_start_time) & (
+                    dates <= self.fit_end_time
+                )
+                if fit_mask is not None:
+                    train_mask &= fit_mask.reindex(df.index).to_numpy(
                         dtype=bool, na_value=False
                     )
-                fit_df = df.loc[fit_mask]
+                fit_df = df.loc[train_mask]
                 proc.fit(fit_df)
 
             # Skip label processing for test mode
@@ -1011,7 +958,7 @@ class Alpha158(DataHandler):
                 df = proc(
                     df,
                     reference_mask=reference_mask,
-                    transform_mask=non_suspended_mask,
+                    transform_mask=transform_mask,
                 )
             elif isinstance(proc, CSNeutralize):
                 df = proc(df, reference_mask=reference_mask)
@@ -1019,10 +966,6 @@ class Alpha158(DataHandler):
                 df = proc(df)
 
         df.columns = df.columns.droplevel()
-        if suspended is not None:
-            df["Is_suspend"] = suspended
-        if is_st is not None:
-            df["Is_st"] = is_st
         return df
 
     def fetch_data(self) -> dict:
@@ -1032,19 +975,18 @@ class Alpha158(DataHandler):
         calculated by ``process_data`` after selecting that handler's window.
         The returned frames must be treated as immutable by callers.
         """
-        df = DataLoader.load_instruments_features(
+        quotes = DataLoader.load_instruments_features(
             self.data_dir, self.instruments, self.start_time, self.end_time
         )
-        quotes = df[["Date", "Instrument"]].copy()
+        df = self.align_instruments_to_calendar(quotes)
+
+        # Keep actual quote dates separate from calendar rows added for suspensions.
+        quotes = quotes[["Date", "Instrument"]].copy()
         quotes["Date"] = pd.to_datetime(quotes["Date"], errors="coerce").dt.strftime(
             "%Y-%m-%d"
         )
         quote_index = pd.MultiIndex.from_frame(quotes.dropna()).unique()
 
-        # Align each stock to the common market calendar before calculating any
-        # rolling feature or forward label. Missing whole rows are treated as
-        # suspension days and filled according to market semantics.
-        df = self.align_instruments_to_calendar(df)
         daily = df.set_index(["Date", "Instrument"]).sort_index()
         turnover = daily["Turnover_rate_f"]
 
@@ -1219,13 +1161,41 @@ class Alpha158(DataHandler):
             offset = self.LABEL_EXIT_OFFSETS[name]
             feature_label_df.loc[dates.isin(calendar[-offset:]), name] = np.nan
 
-        return self.process(
+        suspended = feature_label_df.pop("Is_suspend")
+        is_st = feature_label_df.pop("Is_st")
+        non_suspended_mask = suspended.eq(0).fillna(False)
+        valid_mask = non_suspended_mask & is_st.eq(0).fillna(False)
+
+        fit_mask = valid_mask
+        reference_mask = valid_mask
+        if self.instruments_d is not None:
+            # Estimate cross-sectional statistics from each day's constituents.
+            universe_mask = feature_label_df.index.swaplevel().isin(self.instruments_d)
+            reference_mask = valid_mask & universe_mask
+            if mode == "train" and self.processors:
+                # Keep the history of all stocks known by the fit cutoff.
+                fit_instruments = {
+                    code
+                    for code, date in self.instruments_d
+                    if date <= self.fit_end_time
+                }
+                fit_mask = valid_mask & feature_label_df.index.isin(
+                    fit_instruments, level="Instrument"
+                )
+
+        feature_label_df = self.process(
             df=feature_label_df,
             feature_names=self.feature_names,
             label_names=self.label_names,
             processors=self.processors,
+            fit_mask=fit_mask,
+            reference_mask=reference_mask,
+            transform_mask=non_suspended_mask,
             mode=mode,
-        ).astype("float32")
+        )
+        feature_label_df["Is_suspend"] = suspended.reindex(feature_label_df.index)
+        feature_label_df["Is_st"] = is_st.reindex(feature_label_df.index)
+        return feature_label_df.astype("float32")
 
     def setup_data(self, mode: str = "train") -> pd.DataFrame:
         return self.process_data(self.fetch_data(), mode=mode)
