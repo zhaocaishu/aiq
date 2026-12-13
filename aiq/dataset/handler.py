@@ -124,9 +124,11 @@ class Alpha158(DataHandler):
     HF_WINDOW_BARS = 6
 
     HF_TS_FEATURES = [
+        "CS_HF_OPEN_RET",
         "CS_HF_TAIL_RET",
         "CS_HF_SIGNED_AMT_IMB",
         "CS_HF_TAIL_AMT_RATIO",
+        "CS_HF_RV_IMB",
     ]
     HF_MA_WINDOW = 5
     HF_MA_FEATURES = ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]
@@ -646,6 +648,7 @@ class Alpha158(DataHandler):
         for name in [
             "CS_RET_1D",
             "CS_GAP",
+            "CS_VWAP0",
             "CS_AMT_MA20_RATIO",
             "CS_TURN_RATE",
             "CS_MFD_INFLOW_VOL_RATIO",

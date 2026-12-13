@@ -209,7 +209,10 @@ class CSWinsorize(Processor):
         # Apply bounds to all trading stocks, including non-member history.
         rows = transform_mask if transform_mask is not None else slice(None)
         df.loc[rows, cols] = (
-            df.loc[rows, cols].groupby(level="Date", group_keys=False).apply(winsorize)
+            df.loc[rows, cols]
+            .groupby(level="Date", group_keys=False)
+            .apply(winsorize)
+            .astype(df.dtypes.loc[cols])
         )
         return df
 
