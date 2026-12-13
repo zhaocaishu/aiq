@@ -148,6 +148,9 @@ class Evaluator:
         )
         volume, amount = trade_data["Volume"], trade_data["AMount"]
         no_trade = volume.eq(0) & amount.eq(0)
+        if "Is_suspend" not in inst_features:
+            inst_features["Is_suspend"] = no_trade
+        no_trade |= inst_features["Is_suspend"].ne(0).fillna(True)
         valid_trade = (
             np.isfinite(volume) & np.isfinite(amount) & volume.gt(0) & amount.gt(0)
         )
@@ -156,7 +159,7 @@ class Evaluator:
         if invalid_vwap.any():
             date, instrument = inst_features.loc[invalid_vwap, key_cols].iloc[0]
             raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
-        inst_features["VWAP"] = vwap
+        inst_features["VWAP"] = vwap.mask(no_trade)
         if "Is_st" not in inst_features:
             inst_features["Is_st"] = 0
         inst_features = inst_features[
@@ -170,6 +173,7 @@ class Evaluator:
                 "Low",
                 "VWAP",
                 "Adj_factor",
+                "Is_suspend",
                 "Is_st",
             ]
         ]
@@ -196,8 +200,8 @@ class Evaluator:
             validate="many_to_one",
         )
 
-        # Membership applies on the execution date; only prediction scores
-        # are lagged. Out-of-universe quotes remain available to holdings.
+        # Check membership when planning and executing purchases. Keep quotes
+        # outside the universe for valuing and selling existing holdings.
         df["IN_UNIVERSE"] = pd.MultiIndex.from_frame(df[key_cols]).isin(
             pd.MultiIndex.from_frame(universe[key_cols])
         )

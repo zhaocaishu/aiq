@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from aiq.utils.decision import OrderDir
 from aiq.utils.exchange import Exchange
-from aiq.utils.decision import Order
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,15 @@ class Portfolio:
     cash: float
     position_value: float
     holdings: Tuple[Position, ...]
+
+
+@dataclass(frozen=True)
+class _RebalancePlan:
+    """信号日收盘后确定的次日卖出名单、买入优先级和单票预算。"""
+
+    sell_queue: Tuple[str, ...] = ()
+    buy_queue: Tuple[str, ...] = ()
+    cash_per_stock: float = 0.0
 
 
 class BaseBacktester(ABC):
@@ -163,20 +172,17 @@ class TopKDropoutBacktester(BaseBacktester):
         stamp_tax: float = 0.001,
         min_commission: float = 5,
         risk_degree: float = 0.95,
-        method_sell: str = "bottom",
-        method_buy: str = "top",
         forbid_all_trade_at_limit: bool = False,
     ) -> Dict[str, float]:
         cash = initial_capital
         # positions stores synthetic adjusted shares: raw shares / entry adj_factor.
         # Raw prices still drive lot sizing, order values and exchange limit checks.
         positions: Dict[str, float] = {}
-        hold_start: Dict[str, Any] = {}
+        entry_indices: Dict[str, int] = {}
         prev_prices: Dict[str, float] = {}
 
         # 初始资金作为基准净值，每个回测交易日记录一次收益。
         nav_series: List[float] = [initial_capital]
-        daily_returns: List[float] = []
         turnover_series: List[float] = []
         exchange = Exchange()
 
@@ -209,7 +215,7 @@ class TopKDropoutBacktester(BaseBacktester):
         limit_mode = (
             "禁止双向交易" if forbid_all_trade_at_limit else "允许卖涨停/买跌停"
         )
-        self._print_kv("涨跌停模式", limit_mode, width=18)
+        self._print_kv("全天封板限制", limit_mode, width=18)
         self.logger.info("═" * 72)
 
         if self.trading_calendar is None:
@@ -218,6 +224,8 @@ class TopKDropoutBacktester(BaseBacktester):
             return {}
 
         df = df.copy()
+        if not {"High", "Low"}.issubset(df.columns):
+            raise ValueError("全天 VWAP 回测需要 High 和 Low 判断涨跌停")
         if self.adj_factor_col not in df.columns:
             raise ValueError(f"缺少复权因子列: {self.adj_factor_col}")
         df[self.adj_factor_col] = pd.to_numeric(
@@ -233,21 +241,18 @@ class TopKDropoutBacktester(BaseBacktester):
             if not pd.api.types.is_bool_dtype(df[self.universe_col]):
                 raise ValueError(f"每日股票池标记列必须为布尔类型: {self.universe_col}")
             df[self.universe_col] = df[self.universe_col].fillna(False)
-        # Exclude ST signals before lagging scores. Recheck status on the buy date.
+            df.loc[~df[self.universe_col], self.score_col] = np.nan
+
+        # Exclude invalid signals and recheck trading restrictions on execution.
         if "Is_st" in df:
             df["Is_st"] = df["Is_st"].ne(0).fillna(True)
             df.loc[df["Is_st"], self.score_col] = np.nan
+        if "Is_suspend" in df:
+            df.loc[df["Is_suspend"].ne(0).fillna(True), self.score_col] = np.nan
         df[self.date_col] = pd.to_datetime(df[self.date_col]).dt.strftime("%Y-%m-%d")
         full_calendar = sorted(
             set(pd.to_datetime(self.trading_calendar).strftime("%Y-%m-%d"))
         )
-        date_index = {date: i for i, date in enumerate(full_calendar)}
-        prev_date = dict(zip(full_calendar[1:], full_calendar[:-1]))
-        scores = df.set_index([self.date_col, self.instrument_col])[self.score_col]
-        keys = pd.MultiIndex.from_arrays(
-            [df[self.date_col].map(prev_date), df[self.instrument_col]]
-        )
-        df["Score"] = scores.reindex(keys).to_numpy()
 
         # 日历可包含预加载历史，但只模拟输入数据覆盖的日期区间。
         start_date = df[self.date_col].min()
@@ -304,7 +309,6 @@ class TopKDropoutBacktester(BaseBacktester):
 
             total_asset = cash + position_value
             daily_return = total_asset / nav_series[-1] - 1.0
-            daily_returns.append(daily_return)
             nav_series.append(total_asset)
 
             # 建仓日按买入金额计换手；其余日期沿用买卖金额均值口径。
@@ -324,251 +328,89 @@ class TopKDropoutBacktester(BaseBacktester):
                 holdings=holdings,
             )
 
-        for date in calendar:
-            i = date_index[date]
-            daily = df[df[self.date_col] == date]
-            if daily.empty:
-                # 区间内整日行情缺失不能静默缩短统计期间。
-                raise ValueError(f"{date}: 回测区间内缺少整日行情，请补齐数据")
-            daily_dict = daily.set_index(self.instrument_col).to_dict(orient="index")
+        def _generate_orders(
+            portfolio: Portfolio,
+            daily_dict: Dict[str, Dict[str, Any]],
+            execution_index: int,
+        ) -> _RebalancePlan:
+            """按信号日收盘价和日终净值制定下一交易日的换仓计划。"""
+            cash_per_stock = portfolio.total_asset * risk_degree / self.top_k
+            scores = {
+                inst: row[self.score_col]
+                for inst, row in daily_dict.items()
+                if np.isfinite(row[self.score_col])
+            }
 
-            def _is_tradable(inst_id: str, direction: Optional[int] = None) -> bool:
-                # 成交、整手计算和涨跌停使用原始价格，复权因子用于份额换算。
-                row = daily_dict.get(inst_id)
-                if row is None or not self._valid_price(row.get("VWAP")):
-                    return False
+            def score(inst: str) -> float:
+                return scores.get(inst, float("-inf"))
+
+            buy_pool = sorted(
+                (
+                    inst
+                    for inst in scores
+                    if inst not in positions
+                    and self._valid_price(daily_dict[inst]["Close"])
+                    and daily_dict[inst]["Close"] * 100 <= cash_per_stock
+                ),
+                key=score,
+                reverse=True,
+            )
+
+            # 空缺仓位优先补足，其余候选与原持仓合并排序，同分优先保留持仓。
+            vacancies = self.top_k - len(positions)
+            candidates = buy_pool[: max(0, vacancies + n_drop)]
+            combined = sorted([*positions, *candidates], key=score, reverse=True)
+            sell_queue = tuple(
+                inst
+                for inst in combined[self.top_k :]
+                if inst in positions
+                and execution_index - entry_indices[inst] >= hold_thresh
+            )
+            buy_queue = tuple(candidates[: vacancies + len(sell_queue)])
+            return _RebalancePlan(sell_queue, buy_queue, cash_per_stock)
+
+        def _execute_orders(
+            day_index: int, daily_dict: Dict[str, Dict[str, Any]], plan: _RebalancePlan
+        ) -> Tuple[float, float]:
+            """按当日 VWAP 执行上一交易日的计划，未成交订单当日失效。"""
+            nonlocal cash
+
+            def _is_tradable(row: Dict[str, Any], direction: OrderDir) -> bool:
                 if not self._valid_price(row.get(self.adj_factor_col)):
                     return False
-                if direction == Order.BUY:
+                if direction == OrderDir.BUY:
                     if self.universe_col is not None and not row[self.universe_col]:
                         return False
                     if row.get("Is_st", False):
                         return False
                 return exchange.is_stock_tradable(
-                    stock_id=inst_id,
-                    price_col="Close",
+                    row=row,
+                    price_col="VWAP",
                     up_limit_col=self.up_limit_col,
                     down_limit_col=self.down_limit_col,
-                    daily_dict=daily_dict,
                     direction=None if forbid_all_trade_at_limit else direction,
                 )
 
-            daily_buy_value = 0.0
             daily_sell_value = 0.0
-            current_holdings = list(positions.keys())
-
-            if not current_holdings:
-                buy_candidates = [
-                    inst
-                    for inst in daily_dict
-                    if np.isfinite(daily_dict[inst]["Score"])
-                    and _is_tradable(inst, Order.BUY)
-                ]
-                if method_buy == "top":
-                    buy_candidates.sort(
-                        key=lambda x: daily_dict[x]["Score"], reverse=True
-                    )
-                else:
-                    raise NotImplementedError(
-                        f"不支持的建仓模式: method_buy={method_buy}"
-                    )
-                if buy_candidates:
-                    invest_cash = cash * risk_degree
-                    cash_per_stock = invest_cash / min(self.top_k, len(buy_candidates))
-                    buy_queue = []
-                    reserved_cash = 0.0
-                    for inst in buy_candidates:
-                        price = daily_dict[inst]["VWAP"]
-                        lot_value = price * 100
-                        lot_cost = lot_value + max(
-                            lot_value * commission, min_commission
-                        )
-                        if (
-                            lot_value > cash_per_stock
-                            or lot_cost > cash - reserved_cash
-                        ):
-                            continue
-                        buy_queue.append(inst)
-                        reserved_cash += lot_cost
-                        if len(buy_queue) == self.top_k:
-                            break
-                    self.logger.info(f"  ▶ 初始建仓  买入 {len(buy_queue)} 只")
-                    w, a = self._print_table_header(
-                        "代码",
-                        "价格",
-                        "买入股数",
-                        "佣金",
-                        "净买入市值",
-                        widths=[14, 10, 12, 10, 14],
-                        indent=4,
-                    )
-                    for inst in buy_queue:
-                        price = daily_dict[inst].get("VWAP")
-                        adj_factor = daily_dict[inst].get(self.adj_factor_col)
-                        lot_value = price * 100
-                        reserved_cash -= lot_value + max(
-                            lot_value * commission, min_commission
-                        )
-                        shares = _buy_shares(
-                            price, cash_per_stock, cash - reserved_cash
-                        )
-                        if shares < 100:
-                            continue
-                        invest = shares * price
-                        comm = max(invest * commission, min_commission)
-                        daily_buy_value += invest
-                        cash -= invest + comm
-                        positions[inst] = shares / float(adj_factor)
-                        hold_start[inst] = date
-                        self._print_table_row(
-                            inst,
-                            f"{price:.2f}",
-                            f"{shares}",
-                            f"{comm:,.2f}",
-                            f"{invest:,.2f}",
-                            widths=w,
-                            aligns=a,
-                            indent=4,
-                        )
-
-                # 无论建仓成功或继续空仓，都记录并展示完整的日终结果。
-                portfolio = _record_day(
-                    date, daily_dict, daily_buy_value, daily_sell_value, opening=True
-                )
-                self._log_daily_holdings(portfolio)
-                continue
-
-            score_map = {}
-            for _inst, _row in daily_dict.items():
-                _s = _row.get("Score", np.nan)
-                score_map[_inst] = _s if np.isfinite(_s) else float("-inf")
-            last_pool = sorted(
-                current_holdings,
-                key=lambda inst: score_map.get(inst, float("-inf")),
-                reverse=True,
-            )
-            buy_pool = sorted(
-                (
-                    inst
-                    for inst in daily_dict
-                    if inst not in positions
-                    and np.isfinite(daily_dict[inst]["Score"])
-                    and _is_tradable(inst, Order.BUY)
-                ),
-                key=lambda inst: daily_dict[inst]["Score"],
-                reverse=True,
-            )
-            if method_sell != "bottom":
-                raise NotImplementedError(
-                    f"不支持的卖出模式: method_sell={method_sell}"
-                )
-
-            # 先排除单票预算买不起一手的股票，再确定整组可成交的换仓计划。
-            target_cash_per_stock = nav_series[-1] * risk_degree / self.top_k
-            buy_pool = [
-                inst
-                for inst in buy_pool
-                if daily_dict[inst]["VWAP"] * 100 <= target_cash_per_stock
-            ]
-            lot_costs = {
-                inst: daily_dict[inst]["VWAP"] * 100
-                + max(daily_dict[inst]["VWAP"] * 100 * commission, min_commission)
-                for inst in buy_pool
-            }
-            n_today_need = n_drop + self.top_k - len(last_pool)
-            while True:
-                today_pool = buy_pool[: max(0, n_today_need)]
-                comb = sorted(
-                    last_pool + today_pool,
-                    key=lambda inst: score_map.get(inst, float("-inf")),
-                    reverse=True,
-                )
-                bottom_n = set(comb[self.top_k :])
-                sell_candidates = [inst for inst in last_pool if inst in bottom_n]
-
-                sell_queue = []
-                blocked_hold, blocked_limit = 0, 0
-                available_cash = cash
-                for inst in sell_candidates:
-                    if inst not in hold_start:
-                        continue
-                    hold_days = i - date_index[hold_start[inst]]
-                    if hold_days < hold_thresh:
-                        blocked_hold += 1
-                        continue
-                    if not _is_tradable(inst, Order.SELL):
-                        blocked_limit += 1
-                        continue
-                    sell_value = (
-                        positions[inst]
-                        * daily_dict[inst]["VWAP"]
-                        * daily_dict[inst][self.adj_factor_col]
-                    )
-                    available_cash += sell_value - (
-                        max(sell_value * commission, min_commission)
-                        + sell_value * stamp_tax
-                    )
-                    sell_queue.append(inst)
-
-                n_buy_need = max(0, len(sell_queue) + self.top_k - len(last_pool))
-                buy_queue = today_pool[:n_buy_need]
-                buy_orders = []
-                if not buy_queue:
-                    break
-                reserved_cash = sum(lot_costs[inst] for inst in buy_queue)
-                if reserved_cash > available_cash:
-                    # 资金不足时跳过一手成本最高的候选，重新核对替代关系。
-                    buy_pool.remove(max(buy_queue, key=lot_costs.get))
-                    continue
-
-                cash_per_stock = min(
-                    target_cash_per_stock, available_cash / len(buy_queue)
-                )
-                for inst in buy_queue:
-                    price = daily_dict[inst]["VWAP"]
-                    reserved_cash -= lot_costs[inst]
-                    budget = max(cash_per_stock, price * 100)
-                    shares = _buy_shares(price, budget, available_cash - reserved_cash)
-                    if shares < 100:
-                        break
-                    invest = shares * price
-                    comm = max(invest * commission, min_commission)
-                    available_cash -= invest + comm
-                    buy_orders.append((inst, shares, invest, comm))
-                if len(buy_orders) == len(buy_queue):
-                    break
-                buy_pool.remove(buy_queue[len(buy_orders)])
-
-            if blocked_hold or blocked_limit:
-                self.logger.info(
-                    f"  ⛔ 卖出阻塞: 持有期不足 {blocked_hold} 只, "
-                    f"跌停/停牌/无效价格 {blocked_limit} 只"
-                )
-
-            sell_count = 0
             sold_list = []
-            for inst in sell_queue:
-                if inst not in positions:
+            for inst in plan.sell_queue:
+                row = daily_dict.get(inst)
+                if row is None or not _is_tradable(row, OrderDir.SELL):
                     continue
-                price = daily_dict[inst].get("VWAP")
-                adj_factor = daily_dict[inst].get(self.adj_factor_col)
-                if not self._valid_price(price) or not self._valid_price(adj_factor):
-                    continue
-                # 卖出全部复权份额，等价于按当日原始 VWAP 卖出换算后的股数。
-                adj_shares = positions.pop(inst)
-                sell_value = adj_shares * float(price) * float(adj_factor)
+                sell_value = (
+                    positions.pop(inst) * row["VWAP"] * row[self.adj_factor_col]
+                )
                 daily_sell_value += sell_value
                 comm = max(sell_value * commission, min_commission)
-                tax = sell_value * stamp_tax
-                total_cost = comm + tax
+                total_cost = comm + sell_value * stamp_tax
                 cash += sell_value - total_cost
-                sell_count += 1
+                entry_indices.pop(inst)
                 sold_list.append(
                     (inst, sell_value, total_cost, sell_value - total_cost)
                 )
-                hold_start.pop(inst, None)
+
             if sold_list:
-                self.logger.info(f"  ▶ 卖出 {sell_count} 只")
+                self.logger.info(f"  ▶ 卖出 {len(sold_list)} 只")
                 w, a = self._print_table_header(
                     "代码",
                     "卖出市值",
@@ -588,6 +430,26 @@ class TopKDropoutBacktester(BaseBacktester):
                         indent=4,
                     )
 
+            # 只使用实际卖出后释放的仓位和现金，按原定优先级执行买单。
+            daily_buy_value = 0.0
+            buy_orders = []
+            vacancies = self.top_k - len(positions)
+            for inst in plan.buy_queue[:vacancies]:
+                row = daily_dict.get(inst)
+                if row is None or not _is_tradable(row, OrderDir.BUY):
+                    continue
+                price = row["VWAP"]
+                shares = _buy_shares(price, plan.cash_per_stock, cash)
+                if shares < 100:
+                    continue
+                invest = shares * price
+                comm = max(invest * commission, min_commission)
+                daily_buy_value += invest
+                cash -= invest + comm
+                positions[inst] = shares / row[self.adj_factor_col]
+                entry_indices[inst] = day_index
+                buy_orders.append((inst, price, shares, invest, comm))
+
             if buy_orders:
                 self.logger.info(f"  ▶ 买入 {len(buy_orders)} 只")
                 w, a = self._print_table_header(
@@ -599,13 +461,7 @@ class TopKDropoutBacktester(BaseBacktester):
                     widths=[14, 10, 12, 10, 14],
                     indent=4,
                 )
-                for inst, shares, invest, comm in buy_orders:
-                    price = daily_dict[inst].get("VWAP")
-                    adj_factor = daily_dict[inst].get(self.adj_factor_col)
-                    daily_buy_value += invest
-                    cash -= invest + comm
-                    positions[inst] = shares / float(adj_factor)
-                    hold_start[inst] = date
+                for inst, price, shares, invest, comm in buy_orders:
                     self._print_table_row(
                         inst,
                         f"{price:.2f}",
@@ -617,13 +473,34 @@ class TopKDropoutBacktester(BaseBacktester):
                         indent=4,
                     )
 
+            unfilled_sells = len(plan.sell_queue) - len(sold_list)
+            unfilled_buys = len(plan.buy_queue) - len(buy_orders)
+            if unfilled_sells or unfilled_buys:
+                self.logger.info(
+                    f"  未成交  卖出 {unfilled_sells} 只，买入 {unfilled_buys} 只"
+                )
+            return daily_buy_value, daily_sell_value
+
+        daily_groups = df.groupby(self.date_col, sort=False)
+        plan = _RebalancePlan()
+        for day_index, date in enumerate(calendar):
+            if date not in daily_groups.indices:
+                raise ValueError(f"{date}: 回测区间内缺少整日行情，请补齐数据")
+            daily = daily_groups.get_group(date)
+            daily_dict = daily.set_index(self.instrument_col).to_dict(orient="index")
+
+            opening = not positions
+            buy_value, sell_value = _execute_orders(day_index, daily_dict, plan)
             portfolio = _record_day(
-                date, daily_dict, daily_buy_value, daily_sell_value
+                date, daily_dict, buy_value, sell_value, opening=opening
             )
             self._log_daily_holdings(portfolio)
+            plan = _generate_orders(
+                portfolio, daily_dict, execution_index=day_index + 1
+            )
 
-        rets = np.array(daily_returns)
-        nav = np.array(nav_series)
+        nav = np.asarray(nav_series)
+        rets = nav[1:] / nav[:-1] - 1.0
         if len(rets) == 0:
             return {}
         ann_ret = (nav[-1] / initial_capital) ** (trading_days / len(rets)) - 1.0
@@ -632,7 +509,7 @@ class TopKDropoutBacktester(BaseBacktester):
         )
         mdd = np.min(nav / np.maximum.accumulate(nav) - 1.0)
         ann_vol = rets.std() * np.sqrt(trading_days)
-        avg_turnover = np.mean(turnover_series) if turnover_series else 0.0
+        avg_turnover = np.mean(turnover_series)
 
         self._print_header("【TopK-Dropout 策略结束】", width=72)
         self._print_kv("最终总资产", f"{nav[-1]:>15,.2f}", width=16)
