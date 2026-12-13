@@ -86,13 +86,13 @@ model:
     beta: 3.0
     num_labels: 1
     # All three seeds in train-20261114.log peaked at epoch 9.
-    epochs: 9
+    epochs: 15
     batch_size: 1
     train_stride: 5
     sampler_seed: 42
     warmup_steps: 500
     # Preserve the near-constant learning rate before the logged best step.
-    lr_scheduler_type: "constant_with_warmup"
+    lr_scheduler_type: "cosine"
     learning_rate: 2e-5
     criterion_name: "Hybrid"
 evaluator:
