@@ -169,7 +169,7 @@ class RiskEvaluator:
 
     def _groups(self, group):
         rows = []
-        for factor in ("VOL20", "SIZE", "INDUSTRY"):
+        for factor in (*self.FACTORS, "INDUSTRY"):
             values = group[factor]
             if factor == "INDUSTRY":
                 buckets = values
@@ -317,7 +317,6 @@ class RiskEvaluator:
         return summaries
 
     def format_report(self, tables):
-        summary = self.summarize(tables)
         yearly = self.summarize(tables, period="Y")
 
         def render(frame, columns, percentages=()):
@@ -347,8 +346,9 @@ class RiskEvaluator:
             )
 
         exposures = render(
-            summary["exposures"],
+            yearly["exposures"],
             [
+                "Period",
                 "Factor",
                 "ScoreCorr",
                 "Exposure",
@@ -360,8 +360,9 @@ class RiskEvaluator:
             ("PoolCoverage", "TopCoverage"),
         )
         groups = render(
-            summary["groups"],
+            yearly["groups"],
             [
+                "Period",
                 "Factor",
                 "Group",
                 "Stocks",
@@ -410,8 +411,8 @@ class RiskEvaluator:
             else "无样本"
         )
         return (
-            f"#### 预测风险暴露\n\n连续变量以标准差为单位，行业暴露以权重差的小数表示。\n\n{exposures}\n\n"
-            f"#### 同风险组内评估\n\n分位组 1 最低。组内高分和低分各取 20%，同分并列。\n\n{groups}\n\n"
+            f"#### 预测风险暴露\n\n按年汇总每日暴露。连续变量以标准差为单位，行业暴露以权重差的小数表示。\n\n{exposures}\n\n"
+            f"#### 同风险组内评估\n\n每日分组，按年取均值。分位组 1 最低。组内高分和低分各取 20%，同分并列。\n\n{groups}\n\n"
             f"#### Top{self.top_k} 收益归因\n\n按年汇总每日归因均值，未扣费、未年化。\n\n{attribution}\n\n"
             f"各归因状态的日期数为 {status_text}。\n\n"
             "TopK 先选后过滤，缺失不补选。归因基于风险和标签均完整的样本，"
