@@ -20,7 +20,7 @@ def get_group_columns(
     group : str
         the name of the feature group, i.e. the first level value of the group index.
     exclude_cols : List[str]
-        List of column names (from the last level) to exclude from the result.
+        Regex patterns matched against full column names at the last level.
     """
     if group is None:
         cols = df.columns
@@ -28,7 +28,7 @@ def get_group_columns(
         cols = df.columns[df.columns.get_loc(group)]
 
     if exclude_cols:
-        cols = cols[~cols.get_level_values(-1).isin(exclude_cols)]
+        cols = cols[~cols.get_level_values(-1).str.fullmatch("|".join(exclude_cols))]
 
     return cols
 
