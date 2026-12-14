@@ -128,7 +128,6 @@ class Alpha158(DataHandler):
         "CS_HF_TAIL_RET",
         "CS_HF_SIGNED_AMT_IMB",
         "CS_HF_TAIL_AMT_RATIO",
-        "CS_HF_RV_IMB",
     ]
     HF_MA_WINDOW = 5
     HF_MA_FEATURES = ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]

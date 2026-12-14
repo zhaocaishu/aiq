@@ -51,7 +51,6 @@ data_handler:
             - "TS_HF_TAIL_RET$"
             - "TS_HF_SIGNED_AMT_IMB$"
             - "TS_HF_TAIL_AMT_RATIO$"
-            - "TS_HF_RV_IMB$"
     market_processors:
       - class: RobustZScoreNorm
         module_path: aiq.dataset.processor
@@ -78,7 +77,7 @@ model:
   class: PPNetModel
   module_path: aiq.models.ppnet
   kwargs:
-    d_ts_feat: 12
+    d_ts_feat: 11
     d_cs_feat: 169
     d_fund_feat: 4
     d_mkt_feat: 63
