@@ -33,6 +33,7 @@ data_handler:
             - "CS_TURN_RATE$"
             - "CS_RET_STD20$"
             - "CS_LOG_AMT20$"
+            - "CS_AMIHUD20$"
             - "CS_HF_RV$"
             - "CS_HF_AMIHUD$"
       - class: RobustZScoreNorm
@@ -78,7 +79,7 @@ model:
   module_path: aiq.models.ppnet
   kwargs:
     d_ts_feat: 10
-    d_cs_feat: 169
+    d_cs_feat: 168
     d_fund_feat: 4
     d_mkt_feat: 63
     d_emb: 16

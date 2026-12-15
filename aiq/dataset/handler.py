@@ -321,7 +321,6 @@ class Alpha158(DataHandler):
             high / close,
             low / close,
             vwap / close,
-            amount / Mean(amount, 20),
             turn,
             mfd_inflow_vol_ratio,
             mfd_large_amount_ratio,
@@ -347,7 +346,6 @@ class Alpha158(DataHandler):
             "CS_HIGH0",
             "CS_LOW0",
             "CS_VWAP0",
-            "CS_AMT_MA20_RATIO",
             "CS_TURN_RATE",
             "CS_MFD_INFLOW_VOL_RATIO",
             "CS_MFD_LARGE_AMT_RATIO",
@@ -654,12 +652,11 @@ class Alpha158(DataHandler):
             feature_df[ts_name] = feature_df[name]
             self.feature_names.append(ts_name)
 
-        # Compare today's turnover with the preceding 20 trading days.
-        turn_ma20 = turn.shift(1).rolling(20, min_periods=20).mean()
-        turn_ma20_ratio = Log((turn + 1e-12) / (turn_ma20 + 1e-12))
-        turn_ma20_ratio = turn_ma20_ratio.where(
-            df["Is_suspend"].eq(0) & turn_ma20.gt(0)
-        )
+        # Exclude suspensions without extending the 20-day lookback.
+        valid_turn = turn.where(df["Is_suspend"].eq(0))
+        turn_ma20 = valid_turn.shift(1).rolling(20, min_periods=15).mean()
+        turn_ma20_ratio = Log((valid_turn + 1e-12) / (turn_ma20 + 1e-12))
+        turn_ma20_ratio = turn_ma20_ratio.where(turn_ma20.gt(0))
         feature_df["TS_TURN_MA20_RATIO"] = turn_ma20_ratio.astype("float32")
         self.feature_names.append("TS_TURN_MA20_RATIO")
 

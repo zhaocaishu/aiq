@@ -31,6 +31,7 @@ data_handler:
             - "CS_TURN_RATE$"
             - "CS_RET_STD20$"
             - "CS_LOG_AMT20$"
+            - "CS_AMIHUD20$"
             - "CS_HF_RV$"
             - "CS_HF_AMIHUD$"
 dataset:
