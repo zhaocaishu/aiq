@@ -77,7 +77,7 @@ class PPNetModel(BaseModel):
         self,
         feature_names=None,
         label_names=None,
-        d_ts_feat=11,
+        d_ts_feat=10,
         d_cs_feat=169,
         d_fund_feat=4,
         d_mkt_feat=63,

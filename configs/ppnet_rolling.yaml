@@ -42,10 +42,9 @@ data_handler:
             - "TS_RET_1D$"
             - "TS_GAP$"
             - "TS_VWAP0$"
-            - "TS_AMT_MA20_RATIO$"
-            - "TS_TURN_RATE$"
             - "TS_MFD_INFLOW_VOL_RATIO$"
             - "TS_MFD_LARGE_AMT_RATIO$"
+            - "TS_TURN_MA20_RATIO$"
             - "TS_HF_OPEN_RET$"
             - "TS_HF_TAIL_RET$"
             - "TS_HF_SIGNED_AMT_IMB$"
@@ -74,7 +73,7 @@ model:
   class: PPNetModel
   module_path: aiq.models.ppnet
   kwargs:
-    d_ts_feat: 11
+    d_ts_feat: 10
     d_cs_feat: 169
     d_fund_feat: 4
     d_mkt_feat: 63

@@ -643,19 +643,25 @@ class Alpha158(DataHandler):
             axis=1,
         )
 
-        # Retain price changes, trading activity and moneyflow as daily paths.
         for name in [
             "CS_RET_1D",
             "CS_GAP",
             "CS_VWAP0",
-            "CS_AMT_MA20_RATIO",
-            "CS_TURN_RATE",
             "CS_MFD_INFLOW_VOL_RATIO",
             "CS_MFD_LARGE_AMT_RATIO",
         ]:
             ts_name = "TS_" + name[3:]
             feature_df[ts_name] = feature_df[name]
             self.feature_names.append(ts_name)
+
+        # Compare today's turnover with the preceding 20 trading days.
+        turn_ma20 = turn.shift(1).rolling(20, min_periods=20).mean()
+        turn_ma20_ratio = Log((turn + 1e-12) / (turn_ma20 + 1e-12))
+        turn_ma20_ratio = turn_ma20_ratio.where(
+            df["Is_suspend"].eq(0) & turn_ma20.gt(0)
+        )
+        feature_df["TS_TURN_MA20_RATIO"] = turn_ma20_ratio.astype("float32")
+        self.feature_names.append("TS_TURN_MA20_RATIO")
 
         # Summarize raw moneyflow before cross-sectional preprocessing.
         mean_name = "CS_MFD_LARGE_AMT_RATIO_MA5"
