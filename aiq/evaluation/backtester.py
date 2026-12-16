@@ -4,6 +4,7 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+from unicodedata import east_asian_width
 
 import numpy as np
 import pandas as pd
@@ -101,6 +102,11 @@ class BaseBacktester(ABC):
     ) -> None:
         self.logger.info(f"{' ' * indent}▸ {key:<{width}} {value}")
 
+    @staticmethod
+    def _display_width(text: str) -> int:
+        """按终端显示列数计算宽度，中文和全角字符占两列。"""
+        return sum(2 if east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
     def _log_table_header(
         self,
         *cols: Any,
@@ -109,20 +115,23 @@ class BaseBacktester(ABC):
         indent: int = 4,
     ) -> Tuple[List[int], List[str]]:
         if widths is None:
-            widths = [max(len(str(c)) + 4, 12) for c in cols]
+            widths = [max(self._display_width(str(c)) + 4, 12) for c in cols]
         if aligns is None:
             aligns = ["<"] + [">"] * (len(cols) - 1)
-        line = " ".join(f"{c:{a}{w}}" for c, a, w in zip(cols, aligns, widths))
+        self._log_table_row(*cols, widths=widths, aligns=aligns, indent=indent)
         sep = " ".join("─" * w for w in widths)
-        self.logger.info(f"{' ' * indent}{line}")
         self.logger.info(f"{' ' * indent}{sep}")
         return widths, aligns
 
     def _log_table_row(
         self, *vals: Any, widths: List[int], aligns: List[str], indent: int = 4
     ) -> None:
-        line = " ".join(f"{v:{a}{w}}" for v, a, w in zip(vals, aligns, widths))
-        self.logger.info(f"{' ' * indent}{line}")
+        cells = []
+        for value, align, width in zip(vals, aligns, widths):
+            text = str(value)
+            padding = max(0, width - self._display_width(text))
+            cells.append(f"{text:{align}{len(text) + padding}}")
+        self.logger.info(f"{' ' * indent}{' '.join(cells)}")
 
     def _log_daily_portfolio(self, portfolio: Portfolio) -> None:
         """输出日终交易摘要和持仓明细。"""
