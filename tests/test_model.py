@@ -1,44 +1,46 @@
+from inspect import signature
+from pathlib import Path
+
 import torch
+import yaml
 
-from aiq.utils.config import config as cfg
-from aiq.utils.module import init_instance_by_config
-from aiq.utils.logging import get_logger
+from aiq.layers import PPNet
+from aiq.losses import HybridLoss, MarginRankingLoss
 
 
-if __name__ == "__main__":
-    # config
-    cfg.from_file("./configs/ppnet.yaml")
+def test_ppnet_forward_and_backward():
+    path = Path(__file__).resolve().parents[1] / "configs" / "ppnet.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    params = config["model"]["kwargs"]
+    seq_len = config["dataset"]["kwargs"]["seq_len"]
+    n = 64
 
-    # logger
-    logger = get_logger("MODEL")
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        model = PPNet(**{key: params[key] for key in signature(PPNet).parameters})
+        ts = torch.randn(n, seq_len, params["d_ts_feat"], requires_grad=True)
+        cs = torch.randn(n, params["d_cs_feat"], requires_grad=True)
+        market = torch.randn(1, seq_len, params["d_mkt_feat"]).expand(n, -1, -1)
+        scores = model(ts, cs, market)
 
-    model = init_instance_by_config(
-        cfg.model,
-        save_dir="./checkpoints",
-        logger=logger,
-    )
-    logger.info("Model initialized successfully")
+    assert scores.shape == (n, params["num_labels"])
+    assert torch.isfinite(scores).all()
+    loss = HybridLoss()(scores, torch.linspace(-1, 1, n).unsqueeze(1))
+    assert torch.isfinite(loss)
+    loss.backward()
+    for x in (ts, cs, model.prediction_heads[0].weight):
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert x.grad.abs().sum() > 0
 
-    dummy_industry_ids = (
-        torch.zeros(100, 2).to("cuda" if torch.cuda.is_available() else "cpu").long()
-    )
-    dummy_stock_ts_features = torch.zeros(
-        100, cfg.dataset.kwargs.seq_len, cfg.model.kwargs.d_ts_feat
-    ).to("cuda" if torch.cuda.is_available() else "cpu")
-    dummy_stock_cs_features = torch.zeros(100, cfg.model.kwargs.d_cs_feat).to(
-        "cuda" if torch.cuda.is_available() else "cpu"
-    )
-    dummy_stock_fund_features = torch.zeros(100, cfg.model.kwargs.d_fund_feat).to(
-        "cuda" if torch.cuda.is_available() else "cpu"
-    )
-    dummy_market_features = torch.zeros(
-        100, cfg.dataset.kwargs.seq_len, cfg.model.kwargs.d_mkt_feat
-    ).to("cuda" if torch.cuda.is_available() else "cpu")
-    output = model.model(
-        dummy_stock_ts_features,
-        dummy_stock_cs_features,
-        dummy_market_features,
-        dummy_industry_ids,
-        dummy_stock_fund_features,
-    )
-    logger.info(output)
+
+def test_hybrid_loss_uses_winsorized_ic_and_raw_return_ranks():
+    scores = torch.linspace(-1, 1, 101, dtype=torch.float64)
+    returns = scores**3
+    returns[0], returns[-1] = -100, 100
+    # Rank the worst return first so clipping it would change the MR penalty.
+    scores[0] = 2
+    # With 101 sorted observations, the 1st and 99th percentiles are exact.
+    clipped = returns.clamp(returns[1], returns[-2])
+    ic = torch.corrcoef(torch.stack([scores, clipped]))[0, 1]
+    mr = MarginRankingLoss(top_k=30)(scores, returns)
+    torch.testing.assert_close(HybridLoss()(scores, returns), 1 - ic + 0.3 * mr)
