@@ -327,7 +327,7 @@ class RiskEvaluator:
                 return "无可评估样本。"
             frame = frame[columns].copy()
             for column in columns:
-                if column in ("Period", "Factor", "Group"):
+                if column in ("Period", "Factor"):
                     continue
                 if column.endswith("Days"):
                     frame[column] = frame[column].map(lambda x: str(int(x)))
@@ -343,10 +343,44 @@ class RiskEvaluator:
                 index=False,
                 disable_numparse=True,
                 colalign=tuple(
-                    "left" if col in ("Period", "Factor", "Group") else "right"
+                    "left" if col in ("Period", "Factor") else "right"
                     for col in columns
                 ),
             )
+
+        def render_groups(frame):
+            if not frame.empty:
+                frame = frame.loc[frame["Factor"].isin(self.FACTORS)]
+            if frame.empty:
+                return "无可评估样本。"
+
+            periods = yearly["attribution"].get("Period", frame["Period"].unique())
+            keys = ["Period", "Factor"]
+            rows = pd.MultiIndex.from_product([periods, self.FACTORS], names=keys)
+            quantiles = ["Q1", "Q2", "Q3", "Q4", "Q5"]
+            columns = (keys if len(periods) > 1 else ["Factor"]) + quantiles
+            sections = [
+                "每日按各因子从低到高分为 Q1–Q5，按年取日均值。"
+                "HighExcess 为组内预测分前 20% 相对组均值的超额收益，同分并列。"
+            ]
+            for metric in ("RankIC", "HighExcess"):
+                matrix = frame.pivot(index=keys, columns="Group", values=metric)
+                matrix = matrix.add_prefix("Q").reindex(index=rows, columns=quantiles)
+                percentages = quantiles if metric == "HighExcess" else ()
+                sections.append(f"##### {metric}")
+                sections.append(render(matrix.reset_index(), columns, percentages))
+
+            # Attribution has one row per signal date, even when a factor has no groups.
+            expected = len(tables["attribution"]) * len(self.FACTORS) * len(quantiles)
+            if frame[["RankICDays", "HighExcessDays"]].sum().min() < expected:
+                sections.append("部分分组或指标缺少有效日期，均值仅统计有效日期。")
+            coverage = frame[["LabelCoverage", "HighLabelCoverage", "LowLabelCoverage"]]
+            min_coverage = coverage.min().min()
+            if min_coverage < 0.99:
+                sections.append(
+                    f"部分分组的年均标签覆盖率低于 99%，最低为 {min_coverage:.2%}。"
+                )
+            return "\n\n".join(sections)
 
         exposures = render(
             yearly["exposures"],
@@ -362,32 +396,7 @@ class RiskEvaluator:
             ],
             ("PoolCoverage", "TopCoverage"),
         )
-        groups = render(
-            yearly["groups"],
-            [
-                "Period",
-                "Factor",
-                "Group",
-                "Stocks",
-                "RankIC",
-                "HighExcess",
-                "HighLow",
-                "LabelCoverage",
-                "HighLabelCoverage",
-                "LowLabelCoverage",
-                "Days",
-                "RankICDays",
-                "HighExcessDays",
-                "HighLowDays",
-            ],
-            (
-                "HighExcess",
-                "HighLow",
-                "LabelCoverage",
-                "HighLabelCoverage",
-                "LowLabelCoverage",
-            ),
-        )
+        groups = render_groups(yearly["groups"])
         attribution_columns = [
             "Period",
             "PoolExcessReturn",
@@ -415,7 +424,7 @@ class RiskEvaluator:
         )
         return (
             f"#### 预测风险暴露\n\n按年汇总每日暴露。连续变量以标准差为单位，行业暴露以权重差的小数表示。\n\n{exposures}\n\n"
-            f"#### 同风险组内评估\n\n每日分组，按年取均值。分位组 1 最低。组内高分和低分各取 20%，同分并列。\n\n{groups}\n\n"
+            f"#### 同风险组内评估\n\n{groups}\n\n"
             f"#### Top{self.top_k} 收益归因\n\n按年汇总每日归因均值，未扣费、未年化。\n\n{attribution}\n\n"
             f"各归因状态的日期数为 {status_text}。\n\n"
             "TopK 先选后过滤，缺失不补选。归因基于风险和标签均完整的样本，"
