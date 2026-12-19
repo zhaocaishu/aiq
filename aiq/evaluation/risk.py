@@ -10,8 +10,8 @@ class RiskEvaluator:
     No significance statistics are reported because forward labels overlap.
     """
 
-    FACTORS = ("SIZE", "VOL20", "TURN20", "BETA60")
-    CONTRIBUTIONS = ("Industry", "SIZE", "VOL20", "TURN20", "BETA60", "Residual")
+    FACTORS = ("SIZE", "VOL20", "TURN20", "BETA60", "REV5", "MOM60")
+    CONTRIBUTIONS = ("Industry", *FACTORS, "Residual")
 
     def __init__(
         self,
@@ -82,6 +82,9 @@ class RiskEvaluator:
             risk["BETA60"] = returns.rolling(60, min_periods=60).cov(
                 market_returns
             ) / market_var.where(market_var.gt(1e-12))
+            # Exclude the five most recent sessions from momentum.
+            risk["REV5"] = 1 - price / price.shift(5)
+            risk["MOM60"] = price.shift(5) / price.shift(60) - 1
             risk["INDUSTRY"] = stock.get("Ind_class_l1", pd.Series(np.nan, index=dates))
             risk[self.instrument_col] = instrument
             risk.index.name = self.date_col
