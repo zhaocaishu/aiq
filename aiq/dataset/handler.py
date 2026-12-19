@@ -660,23 +660,12 @@ class Alpha158(DataHandler):
         feature_df["TS_TURN_MA20_RATIO"] = turn_ma20_ratio.astype("float32")
         self.feature_names.append("TS_TURN_MA20_RATIO")
 
-        # Keep the flow direction when large trades oppose the intraday move.
-        price_change = close - open
-        divergence = mfd_large_amount_ratio.mask(
-            price_change * mfd_large_amount_ratio >= 0, 0.0
-        ).where(price_change.notna())
-        flows = {
-            "CS_MFD_LARGE_AMT_RATIO_MA5": mfd_large_amount_ratio,
-            "CS_MFD_PRICE_DIVERGENCE5": divergence,
-        }
-        for name, flow in flows.items():
-            feature_df[name] = flow.rolling(5, min_periods=5).mean().astype("float32")
-            self.feature_names.append(name)
-
-        # Cache the raw mean; only the peer-relative value enters the model.
-        feature_df["MFD_INFLOW_VOL_RATIO_MA5"] = (
-            mfd_inflow_vol_ratio.rolling(5, min_periods=5).mean().astype("float32")
+        # Summarize raw moneyflow before cross-sectional preprocessing.
+        mean_name = "CS_MFD_LARGE_AMT_RATIO_MA5"
+        feature_df[mean_name] = (
+            mfd_large_amount_ratio.rolling(5, min_periods=5).mean().astype("float32")
         )
+        self.feature_names.append(mean_name)
 
         # 根据List_date过滤上市前3个月的数据
         list_date = pd.to_datetime(df["List_date"].iloc[0])
@@ -684,7 +673,7 @@ class Alpha158(DataHandler):
         return feature_df[pd.to_datetime(feature_df["Date"]) >= min_date]
 
     def _merge_industry_features(self, feature_df: pd.DataFrame) -> pd.DataFrame:
-        # Use raw returns, money flow and the industry classification on each date.
+        # Use unprocessed returns and the industry classification on each date.
         values = pd.DataFrame(
             {
                 f"CS_INDUSTRY_RET{window}": 1.0 / feature_df[f"CS_ROC{window}"] - 1
@@ -696,8 +685,6 @@ class Alpha158(DataHandler):
         values["CS_INDUSTRY_UP_RATIO5"] = (
             (returns_5d > 0).astype(float).where(returns_5d.notna())
         )
-        flow_name = "CS_EXCESS_MFD_INFLOW_VOL_RATIO_MA5"
-        values[flow_name] = feature_df["MFD_INFLOW_VOL_RATIO_MA5"]
 
         reference_mask = feature_df["Is_suspend"].eq(0)
         reference_mask &= feature_df["Is_st"].eq(0).fillna(False)
@@ -722,7 +709,6 @@ class Alpha158(DataHandler):
             market_groups.transform("sum") - reference.fillna(0)
         ) / market_count.where(market_count > 0)
         industry = industry.fillna(market)
-        industry[flow_name] = values[flow_name] - industry[flow_name]
 
         for window in [5, 20]:
             name = f"CS_INDUSTRY_RET{window}"
@@ -770,21 +756,6 @@ class Alpha158(DataHandler):
             day_complete and group["AMount"].notna().all() and total_amount > 0
         )
 
-        # Three consecutive same-direction bars, weighted by their smallest amount.
-        amount_persistence = np.nan
-        if amount_complete:
-            direction = np.sign(returns.to_numpy())
-            minute = group["Bar_minute"].to_numpy()
-            persistent = (
-                (direction[2:] == direction[1:-1])
-                & (direction[2:] == direction[:-2])
-                & (minute[2:] - minute[:-2] == 2 * cls.HF_BAR_MINUTES)
-            )
-            amount = amounts.to_numpy()
-            weight = np.minimum.reduce([amount[:-2], amount[1:-1], amount[2:]])
-            signed_amount = direction[2:] * weight * persistent
-            amount_persistence = signed_amount.sum() / total_amount
-
         def window_stats(start_minute, end_minute):
             window = group[group["Bar_minute"].between(start_minute, end_minute)]
             window_returns = window["Ret_5m"]
@@ -809,6 +780,7 @@ class Alpha158(DataHandler):
             14 * 60 + 35, cls.HF_AFTERNOON[1]
         )
 
+        # Preserve the input column order used by existing model checkpoints.
         features = {
             "CS_HF_RV": realized_variance,
             "CS_HF_SKEW": returns.skew(),
@@ -824,7 +796,6 @@ class Alpha158(DataHandler):
             "CS_HF_DOWN_VOL_RATIO": down_vol_ratio,
             "CS_HF_OPEN_RV_RATIO": open_rv_ratio,
             "CS_HF_TAIL_RV_RATIO": tail_rv_ratio,
-            "CS_HF_SIGNED_AMT_PERSIST": amount_persistence,
         }
         if len(returns) < cls.HF_MIN_BARS:
             return pd.Series(index=features.keys(), dtype="float32")
@@ -1123,8 +1094,7 @@ class Alpha158(DataHandler):
             self.feature_names = feature_names
         repaired = repaired.set_index(["Date", "Instrument"])
         overlap = feature_df.index.intersection(repaired.index)
-        # Include daily inputs used to calculate industry features.
-        base_names = repaired.columns.drop(["Is_suspend", "Is_st"])
+        base_names = raw_data["feature_names"][: raw_data["industry_feature_offset"]]
         feature_df.loc[overlap, base_names] = repaired.loc[overlap, base_names]
 
         # A cached HF mean is valid once its lookback fits inside the window.
