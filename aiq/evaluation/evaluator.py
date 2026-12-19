@@ -397,11 +397,24 @@ class Evaluator:
         )
         portfolio_display = {
             name: portfolio_stats.get(name, np.nan)
-            for name in ("ARR", "MaxDrawdown", "Sharpe", "AnnVol", "AvgTurnover")
+            for name in (
+                "CumRet",
+                "AnnRet",
+                "MaxDrawdown",
+                "Sharpe",
+                "AnnVol",
+                "AvgTurnover",
+            )
         }
         portfolio_table = self._format_metrics(
             portfolio_display,
-            percentage_metrics=("ARR", "MaxDrawdown", "AnnVol", "AvgTurnover"),
+            percentage_metrics=(
+                "CumRet",
+                "AnnRet",
+                "MaxDrawdown",
+                "AnnVol",
+                "AvgTurnover",
+            ),
         )
 
         quantile_display = quantile_returns.reset_index()

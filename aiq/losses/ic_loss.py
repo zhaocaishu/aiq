@@ -8,11 +8,12 @@ class ICLoss(nn.Module):
     """
     Information Coefficient Loss for Stock Selection.
 
-    By default, compute Pearson IC against return percentiles, averaging ties.
-    With rank_targets=False, use returns winsorized at the 1st and 99th percentiles.
+    By default, compute Pearson IC against returns winsorized at the 1st and
+    99th percentiles. With rank_targets=True, use return percentile ranks,
+    assigning the average rank to tied returns.
     """
 
-    def __init__(self, epsilon: float = 1e-8, rank_targets: bool = True):
+    def __init__(self, epsilon: float = 1e-8, rank_targets: bool = False):
         super().__init__()
         if not math.isfinite(epsilon) or epsilon <= 0:
             raise ValueError("epsilon must be finite and greater than zero")

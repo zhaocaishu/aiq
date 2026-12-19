@@ -156,9 +156,7 @@ class BaseBacktester(ABC):
             "后复权收盘价",
             "持仓市值",
             "持仓内权重",
-            "备注",
-            widths=[12, 14, 14, 14, 10, 10],
-            aligns=["<", ">", ">", ">", ">", "<"],
+            widths=[12, 14, 14, 14, 10],
             indent=2,
         )
         for holding in portfolio.holdings:
@@ -168,7 +166,6 @@ class BaseBacktester(ABC):
                 f"{holding.adjusted_close:.2f}",
                 f"{holding.market_value:,.2f}",
                 f"{holding.weight_in_holdings:.2%}",
-                "沿用历史价" if holding.is_stale_price else "",
                 widths=widths,
                 aligns=aligns,
                 indent=2,
@@ -546,9 +543,11 @@ class TopKDropoutBacktester(BaseBacktester):
         daily_returns = nav[1:] / nav[:-1] - 1.0
         if len(daily_returns) == 0:
             return {}
-        annualized_return = (nav[-1] / initial_capital) ** (
-            trading_days_per_year / len(daily_returns)
-        ) - 1.0
+        growth_factor = nav[-1] / initial_capital
+        cumulative_return = growth_factor - 1.0
+        annualized_return = (
+            growth_factor ** (trading_days_per_year / len(daily_returns)) - 1.0
+        )
         daily_volatility = daily_returns.std()
         sharpe_ratio = (
             daily_returns.mean() / daily_volatility * np.sqrt(trading_days_per_year)
@@ -561,14 +560,16 @@ class TopKDropoutBacktester(BaseBacktester):
 
         self._log_header("【TopK-Dropout 策略结束】", width=72)
         self._log_key_value("最终总资产", f"{nav[-1]:>15,.2f}", width=16)
-        self._log_key_value("年化收益", f"{annualized_return:>+15.4%}", width=16)
+        self._log_key_value("累计收益率", f"{cumulative_return:>+15.4%}", width=16)
+        self._log_key_value("年化收益率", f"{annualized_return:>+15.4%}", width=16)
         self._log_key_value("夏普比率", f"{sharpe_ratio:>15.4f}", width=16)
         self._log_key_value("最大回撤", f"{max_drawdown:>+15.4%}", width=16)
-        self._log_key_value("年化波动", f"{annualized_volatility:>15.4%}", width=16)
-        self._log_key_value("平均换手(单边)", f"{average_turnover:>15.4%}", width=16)
+        self._log_key_value("年化波动率", f"{annualized_volatility:>15.4%}", width=16)
+        self._log_key_value("平均单边换手率", f"{average_turnover:>15.4%}", width=16)
         self.logger.info("═" * 72)
         return {
-            "ARR": annualized_return,
+            "CumRet": cumulative_return,
+            "AnnRet": annualized_return,
             "Sharpe": sharpe_ratio,
             "MaxDrawdown": max_drawdown,
             "AnnVol": annualized_volatility,
