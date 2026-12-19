@@ -122,6 +122,7 @@ class Alpha158(DataHandler):
     HF_BARS_PER_DAY = 48
     HF_MIN_BARS = 20
     HF_WINDOW_BARS = 6
+    HF_SHOCK_LOOKBACK = 20
 
     HF_TS_FEATURES = [
         "CS_HF_OPEN_RET",
@@ -838,6 +839,28 @@ class Alpha158(DataHandler):
         daily_features = daily[["Bar_minute", "Ret_5m", "AMount", "Volume"]].apply(
             self._aggregate_daily_hf_features
         )
+
+        # Align regular bars by trading day and time slot.
+        keys = ["Date", "Bar_minute"]
+        slots = bars.loc[regular & ~bars.duplicated(keys, keep=False)].set_index(keys)
+        amount = slots["AMount"].unstack().reindex(self._get_calendar_index())
+        close = slots["Close"].unstack()
+        ret_5m = slots["Ret_5m"].unstack()
+        valid = (close > 0) & (amount >= 0) & np.isfinite(ret_5m)
+        complete = valid.sum(axis=1).eq(self.HF_BARS_PER_DAY)
+
+        # Match the exact 30-minute endpoint to exclude lunch and overnight gaps.
+        horizon = self.HF_WINDOW_BARS * self.HF_BAR_MINUTES
+        future_close = close.rename(columns=lambda t: t - horizon).reindex_like(close)
+        ret_30m = (future_close / close - 1).where(ret_5m > 0)
+
+        # Weight up bars by excess trading value relative to the same slot.
+        history = amount.where(amount > 0).shift(1)
+        median = history.rolling(self.HF_SHOCK_LOOKBACK, min_periods=15).median()
+        weights = (amount / median - 1).clip(lower=0).where(ret_30m.notna())
+        factor = (ret_30m * weights).sum(axis=1) / weights.sum(axis=1)
+        daily_features["CS_HF_UP_SHOCK_RET"] = factor.where(complete).astype("float32")
+
         self.hf_feature_names = daily_features.columns.tolist()
         daily_features = daily_features.reset_index()
         daily_features["Instrument"] = bars["Instrument"].iloc[0]
