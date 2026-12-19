@@ -249,7 +249,7 @@ def ensemble_predict(
     model_names: Sequence[str],
     logger: Logger,
 ) -> pd.DataFrame:
-    """Load models one at a time and average predictions after key alignment."""
+    """Average daily cross-sectional z-scores, preserving raw single-model scores."""
     if not model_names or len(model_names) != len(set(model_names)):
         raise ValueError("Model checkpoint names must be non-empty and unique.")
     label_names = list(dataset.label_names)
@@ -268,6 +268,15 @@ def ensemble_predict(
             raw_predictions = model.predict(dataset)
         del model
         pred_df = prepare_predictions(raw_predictions, label_names, model_name)
+
+        if len(model_names) > 1:
+            scores = pred_df[pred_cols].astype(np.float64)
+            daily = scores.groupby(level="Date", sort=False)
+            std = daily.transform("std", ddof=0)
+            # Constant scores carry no ranking information.
+            pred_df[pred_cols] = ((scores - daily.transform("mean")) / std).where(
+                std > 0, 0.0
+            )
 
         if base_df is None:
             base_df = pred_df.copy()

@@ -62,7 +62,7 @@ python3 tools/eval.py \
     --save_dir ./output/ppnet/test
 ```
 
-预测时沿用训练配置和 `--data_seed`，加载模型及 `data_handler.pkl`。多个模型的预测按股票和日期对齐后取平均，输出原始收益标签及预测分数。
+预测时沿用训练配置和 `--data_seed`，加载模型及 `data_handler.pkl`。单模型保留原始分数。多模型集成时，每个模型按交易日对各预测列独立做截面 ZScore，再按股票和日期对齐后等权平均。原始收益标签保持不变。
 
 输出目录包含 `predictions.csv` 和 `metrics.txt`。评测读取刚保存的预测文件，与单独评测已有文件使用同一流程。
 
