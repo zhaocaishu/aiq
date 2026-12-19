@@ -380,12 +380,20 @@ class PPNet(nn.Module):
         self.prediction_heads = nn.ModuleList(
             [nn.Linear(d_model, 1, bias=False) for _ in range(num_labels)]
         )
+        self.factor_prediction_head = nn.Linear(d_model, num_labels, bias=False)
+
+    @staticmethod
+    def _decompose_by_factors(x, stock_factor_basis):
+        """Split a cross-section into common and stock-specific components."""
+        common = stock_factor_basis @ (stock_factor_basis.T @ x)
+        return common, x - common
 
     def forward(
         self,
         stock_ts_features,
         stock_cs_features,
         market_state_features,
+        stock_factor_basis,
         stock_industry_ids=None,
         stock_fund_features=None,
     ):
@@ -411,11 +419,16 @@ class PPNet(nn.Module):
             stock_cs_features,
         )
 
-        # Inter-Stock Attention
-        spatial_states = self.spatial_encoder(fused_states)
+        # Learn common and stock-specific effects separately.
+        common, specific = self._decompose_by_factors(fused_states, stock_factor_basis)
+        factor_scores = self.factor_prediction_head(common)
+        spatial_states = self.spatial_encoder(specific)
 
-        # Final Prediction on Spatial Representations
-        predictions = torch.cat(
+        specific_scores = torch.cat(
             [head(spatial_states) for head in self.prediction_heads], dim=-1
         )
-        return predictions
+        # Nonlinear attention can reintroduce industry and style exposures.
+        _, specific_scores = self._decompose_by_factors(
+            specific_scores, stock_factor_basis
+        )
+        return factor_scores + specific_scores

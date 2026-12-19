@@ -300,6 +300,7 @@ class PPNetModel(BaseModel):
                 if stop_training:
                     break
 
+                batch_factor_basis = self.to_device(batch_dict["stock_factor_basis"])
                 batch_industry_ids = self.to_device(batch_dict["stock_industry_ids"])
                 batch_ts_features = self.to_device(batch_dict["stock_ts_features"])
                 batch_cs_features = self.to_device(batch_dict["stock_cs_features"])
@@ -309,6 +310,9 @@ class PPNetModel(BaseModel):
                 )
                 batch_labels = self.to_device(batch_dict["labels"])
 
+                assert not torch.isnan(
+                    batch_factor_basis
+                ).any(), "NaN at batch_factor_basis"
                 assert not torch.isnan(
                     batch_industry_ids
                 ).any(), "NaN at batch_industry_ids"
@@ -330,6 +334,7 @@ class PPNetModel(BaseModel):
                     batch_ts_features,
                     batch_cs_features,
                     batch_market_features,
+                    batch_factor_basis,
                     batch_industry_ids,
                     batch_fund_features,
                 )
@@ -443,6 +448,7 @@ class PPNetModel(BaseModel):
                     torch.cuda.manual_seed(0)
 
             for i, batch_dict in enumerate(val_loader):
+                batch_factor_basis = self.to_device(batch_dict["stock_factor_basis"])
                 batch_industry_ids = self.to_device(batch_dict["stock_industry_ids"])
                 batch_ts_features = self.to_device(batch_dict["stock_ts_features"])
                 batch_cs_features = self.to_device(batch_dict["stock_cs_features"])
@@ -457,6 +463,7 @@ class PPNetModel(BaseModel):
                         batch_ts_features,
                         batch_cs_features,
                         batch_market_features,
+                        batch_factor_basis,
                         batch_industry_ids,
                         batch_fund_features,
                     )
@@ -487,6 +494,7 @@ class PPNetModel(BaseModel):
             batch_ts_features = self.to_device(batch_dict["stock_ts_features"])
             batch_cs_features = self.to_device(batch_dict["stock_cs_features"])
             batch_market_features = self.to_device(batch_dict["market_state_features"])
+            batch_factor_basis = self.to_device(batch_dict["stock_factor_basis"])
             batch_industry_ids = self.to_device(batch_dict["stock_industry_ids"])
             batch_fund_features = self.to_device(batch_dict["stock_fund_features"])
 
@@ -495,6 +503,7 @@ class PPNetModel(BaseModel):
                     batch_ts_features,
                     batch_cs_features,
                     batch_market_features,
+                    batch_factor_basis,
                     batch_industry_ids,
                     batch_fund_features,
                 )

@@ -1290,6 +1290,7 @@ class MarketAlpha158(Alpha158):
             processors,
         )
 
+        self.benchmark = instruments if isinstance(instruments, str) else "000906.SH"
         self.market_names = market_names
         self.market_feature_names = []
         self.market_processors = [
@@ -1420,8 +1421,50 @@ class MarketAlpha158(Alpha158):
             ),
         )
 
+    def _extract_risk_factors(self, raw_data):
+        """Keep raw exposures separate from neutralized CS features."""
+        benchmark = DataLoader.load_market_features(
+            self.data_dir,
+            self.benchmark,
+            start_time=self.start_time,
+            end_time=self.end_time,
+        )
+        if benchmark is None or benchmark.empty:
+            raise ValueError(f"Missing benchmark quotes for {self.benchmark}.")
+        dates = self._get_calendar_index().strftime("%Y-%m-%d")
+        close = benchmark.set_index("Date")["Close"].reindex(dates)
+        close = close.where(np.isfinite(close) & close.gt(0))
+        market_returns = close.pct_change(fill_method=None)
+        market_var = market_returns.rolling(60, min_periods=60).var()
+
+        # Calendar rows inserted for suspensions are not observed quotes.
+        daily = raw_data["daily"][["Close", "Adj_factor", "Turnover_rate_f"]]
+        daily = daily.loc[daily.index.isin(raw_data["quote_index"])]
+        frames = []
+        for instrument, stock in daily.groupby(level="Instrument", sort=False):
+            stock = stock.droplevel("Instrument").reindex(dates)
+            price = (stock["Close"] * stock["Adj_factor"]).where(
+                stock["Close"].gt(0) & stock["Adj_factor"].gt(0)
+            )
+            returns = price.pct_change(fill_method=None)
+            turnover = stock["Turnover_rate_f"]
+            risk = pd.DataFrame(index=dates)
+            risk["VOL20"] = returns.rolling(20, min_periods=20).std()
+            risk["TURN20"] = (
+                turnover.where(turnover.ge(0)).rolling(20, min_periods=20).mean()
+            )
+            risk["BETA60"] = returns.rolling(60, min_periods=60).cov(
+                market_returns
+            ) / market_var.where(market_var.gt(1e-12))
+            risk["Instrument"] = instrument
+            frames.append(risk)
+        return (
+            pd.concat(frames).rename_axis("Date").set_index("Instrument", append=True)
+        )
+
     def fetch_data(self) -> dict:
         raw_data = super().fetch_data()
+        raw_data["risk"] = self._extract_risk_factors(raw_data).astype("float32")
         market_df = DataLoader.load_markets_features(
             self.data_dir,
             self.market_names,
@@ -1493,7 +1536,14 @@ class MarketAlpha158(Alpha158):
         ), "Mismatch in row counts after merging."
 
         self.feature_names.extend(self.market_feature_names)
-        return market_feature_label_df
+
+        # A longer rolling cache must respect this window's lookback limits.
+        risk = raw_data["risk"].reindex(market_feature_label_df.index)
+        dates = risk.index.get_level_values("Date")
+        calendar = self._get_calendar_index().strftime("%Y-%m-%d")
+        for name, warmup in (("VOL20", 20), ("TURN20", 19), ("BETA60", 60)):
+            risk.loc[dates.isin(calendar[:warmup]), name] = np.nan
+        return pd.concat([market_feature_label_df, risk], axis=1)
 
     def load(self, filepath: str):
         with open(filepath, "rb") as f:

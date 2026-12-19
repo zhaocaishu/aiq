@@ -219,6 +219,9 @@ class TSDataset(Dataset):
 
         # Extract features and labels as NumPy arrays for faster access
         self._features = self.data[self.feature_names].to_numpy(copy=False)
+        self._risk_factors = self.data.reindex(
+            columns=["FUND_CAP", "VOL20", "TURN20", "BETA60"]
+        ).to_numpy(dtype=np.float64)
         self._labels = (
             self.data[self.label_names].to_numpy(copy=False)
             if self.label_names
@@ -234,8 +237,8 @@ class TSDataset(Dataset):
         valid_mask = np.ones(len(self.data), dtype=bool)
         for column in ("Is_suspend", "Is_st"):
             if column in self.data:
-                valid_mask &= self.data[column].eq(0).to_numpy(
-                    dtype=bool, na_value=False
+                valid_mask &= (
+                    self.data[column].eq(0).to_numpy(dtype=bool, na_value=False)
                 )
 
         for i, (instrument, date) in enumerate(self._index):
@@ -287,6 +290,25 @@ class TSDataset(Dataset):
 
         return np.array(slices, dtype="object")
 
+    @staticmethod
+    def _build_factor_basis(industry: np.ndarray, style: np.ndarray) -> np.ndarray:
+        """Build an orthonormal basis for daily industry and style exposures."""
+        _, group, counts = np.unique(industry, return_inverse=True, return_counts=True)
+        # All industry indicators together span the intercept, including unknown IDs.
+        basis = np.eye(len(counts))[group] / np.sqrt(counts)
+        style = np.where(np.isfinite(style), style, np.nan)
+        style = style[:, np.isfinite(style).any(axis=0)]
+        if not style.shape[1]:
+            return basis.astype(np.float32)
+
+        # Impute missing exposures at the cross-sectional mean after winsorization.
+        lower, upper = np.nanquantile(style, [0.01, 0.99], axis=0)
+        style = np.nan_to_num(zscore(style.clip(lower, upper)))
+        # Remove industry means before orthogonalizing the style exposures.
+        style = style - basis @ (basis.T @ style)
+        u, s, _ = np.linalg.svd(style, full_matrices=False)
+        return np.column_stack((basis, u[:, s > 1e-6])).astype(np.float32)
+
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         """
         Retrieve a batch of data for the given index (corresponding to a date).
@@ -316,7 +338,15 @@ class TSDataset(Dataset):
         stock_ts_features = features[:, :, self.stock_ts_feature_indices]
         stock_cs_features = features[:, -1, self.stock_cs_feature_indices]
         stock_fund_features = features[:, -1, self.stock_fund_feature_indices]
-        stock_industry_ids = features[:, -1, [self.industry_index_l1, self.industry_index_l2]]
+        stock_industry_ids = features[
+            :, -1, [self.industry_index_l1, self.industry_index_l2]
+        ]
+        stock_industry_ids = np.where(
+            np.isfinite(stock_industry_ids), stock_industry_ids, -1
+        ).astype(np.int64)
+        stock_factor_basis = self._build_factor_basis(
+            stock_industry_ids[:, 0], self._risk_factors[sample_indices]
+        )
         market_state_features = features[:, :, self.market_feature_indices]
 
         # Data Normalization Pipeline
@@ -333,9 +363,8 @@ class TSDataset(Dataset):
         data_dict = {
             "sample_indices": sample_indices.astype(np.int64),
             "ts_slices": [(s.start, s.stop) for s in ts_slices],
-            "stock_industry_ids": np.where(
-                np.isfinite(stock_industry_ids), stock_industry_ids, -1
-            ).astype(np.int64),
+            "stock_industry_ids": stock_industry_ids,
+            "stock_factor_basis": stock_factor_basis,
             "stock_ts_features": stock_ts_features,
             "stock_cs_features": stock_cs_features,
             "stock_fund_features": stock_fund_features,

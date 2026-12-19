@@ -1,9 +1,11 @@
 from inspect import signature
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 
+from aiq.dataset.dataset import TSDataset
 from aiq.layers import PPNet
 from aiq.losses import HybridLoss, MarginRankingLoss
 
@@ -21,14 +23,24 @@ def test_ppnet_forward_and_backward():
         ts = torch.randn(n, seq_len, params["d_ts_feat"], requires_grad=True)
         cs = torch.randn(n, params["d_cs_feat"], requires_grad=True)
         market = torch.randn(1, seq_len, params["d_mkt_feat"]).expand(n, -1, -1)
-        scores = model(ts, cs, market)
+        basis = torch.from_numpy(
+            TSDataset._build_factor_basis(
+                np.arange(n) % 4, np.random.default_rng(42).normal(size=(n, 4))
+            )
+        )
+        scores = model(ts, cs, market, stock_factor_basis=basis)
 
     assert scores.shape == (n, params["num_labels"])
     assert torch.isfinite(scores).all()
     loss = HybridLoss()(scores, torch.linspace(-1, 1, n).unsqueeze(1))
     assert torch.isfinite(loss)
     loss.backward()
-    for x in (ts, cs, model.prediction_heads[0].weight):
+    for x in (
+        ts,
+        cs,
+        model.factor_prediction_head.weight,
+        model.prediction_heads[0].weight,
+    ):
         assert x.grad is not None and torch.isfinite(x.grad).all()
         assert x.grad.abs().sum() > 0
 
