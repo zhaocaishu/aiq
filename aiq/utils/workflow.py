@@ -249,7 +249,7 @@ def ensemble_predict(
     model_names: Sequence[str],
     logger: Logger,
 ) -> pd.DataFrame:
-    """Average daily cross-sectional z-scores, preserving raw single-model scores."""
+    """Ensemble daily scores, then apply the configured industry weight."""
     if not model_names or len(model_names) != len(set(model_names)):
         raise ValueError("Model checkpoint names must be non-empty and unique.")
     label_names = list(dataset.label_names)
@@ -264,6 +264,7 @@ def ensemble_predict(
     for index, model_name in enumerate(model_names, start=1):
         logger.info("Predicting with model %d/%d", index, len(model_names))
         model = load_model(model_config, dataset, model_dir, model_name, logger)
+        industry_weight = getattr(model, "industry_weight", 1.0)
         with torch.no_grad():
             raw_predictions = model.predict(dataset)
         del model
@@ -304,6 +305,15 @@ def ensemble_predict(
 
     assert base_df is not None and pred_sum is not None
     base_df[pred_cols] = pred_sum / len(model_names)
+
+    if industry_weight < 1.0:
+        # Use the same signal-day pool and unknown industry as the factor basis.
+        industry = base_df["IND_CLS_L1"]
+        industry = industry.where(np.isfinite(industry), -1).astype(np.int64)
+        scores = base_df[pred_cols]
+        industry_mean = scores.groupby(["Date", industry], sort=False).transform("mean")
+        base_df[pred_cols] = scores - (1 - industry_weight) * industry_mean
+
     return base_df.reset_index()
 
 

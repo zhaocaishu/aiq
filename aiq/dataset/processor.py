@@ -137,6 +137,27 @@ class RobustZScoreNorm(Processor):
         return df
 
 
+class CSDemean(Processor):
+    """Subtract each feature's daily mean over the reference universe."""
+
+    def __init__(self, fields_group: str, include_cols: List[str]):
+        super().__init__(fields_group)
+        self.include_cols = include_cols
+
+    def __call__(
+        self, df: pd.DataFrame, reference_mask=None, transform_mask=None
+    ) -> pd.DataFrame:
+        cols = get_group_columns(df, self.fields_group)
+        cols = cols[cols.get_level_values(-1).isin(self.include_cols)]
+        values = df[cols].replace([np.inf, -np.inf], np.nan)
+        if transform_mask is not None:
+            values = values.where(transform_mask, axis=0)
+        reference = values if reference_mask is None else values.loc[reference_mask]
+        daily_mean = reference.groupby(level="Date").mean()
+        df[cols] = values.sub(daily_mean, level="Date")
+        return df
+
+
 class CSNeutralize(Processor):
     """Factors Neutralization"""
 

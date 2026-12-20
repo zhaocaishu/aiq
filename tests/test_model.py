@@ -23,12 +23,14 @@ def test_ppnet_forward_and_backward():
         ts = torch.randn(n, seq_len, params["d_ts_feat"], requires_grad=True)
         cs = torch.randn(n, params["d_cs_feat"], requires_grad=True)
         market = torch.randn(1, seq_len, params["d_mkt_feat"]).expand(n, -1, -1)
+        industry_ids = torch.stack((torch.arange(n) % 4, torch.arange(n) % 8), dim=1)
         basis = torch.from_numpy(
             TSDataset._build_factor_basis(
-                np.arange(n) % 4, np.random.default_rng(42).normal(size=(n, 4))
+                industry_ids[:, 0].numpy(),
+                np.random.default_rng(42).normal(size=(n, 4)),
             )
         )
-        scores = model(ts, cs, market, stock_factor_basis=basis)
+        scores = model(ts, cs, market, basis, industry_ids)
 
     assert scores.shape == (n, params["num_labels"])
     assert torch.isfinite(scores).all()
@@ -38,7 +40,8 @@ def test_ppnet_forward_and_backward():
     for x in (
         ts,
         cs,
-        model.factor_prediction_head.weight,
+        model.industry_prediction_head.weight,
+        model.style_prediction_head.weight,
         model.prediction_heads[0].weight,
     ):
         assert x.grad is not None and torch.isfinite(x.grad).all()

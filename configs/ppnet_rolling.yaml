@@ -34,6 +34,15 @@ data_handler:
             - "CS_AMIHUD20$"
             - "CS_HF_RV$"
             - "CS_HF_AMIHUD$"
+      - class: CSDemean
+        module_path: aiq.dataset.processor
+        kwargs:
+          fields_group: "feature"
+          include_cols:
+            - "TS_RET_1D"
+            - "TS_GAP"
+            - "TS_HF_OPEN_RET"
+            - "TS_HF_TAIL_RET"
       - class: RobustZScoreNorm
         module_path: aiq.dataset.processor
         kwargs:
@@ -84,6 +93,7 @@ model:
     s_nhead: 2
     dropout: 0.5
     beta: 3.0
+    industry_weight: 1.0
     num_labels: 1
     # All three seeds in train-20261114.log peaked at epoch 9.
     epochs: 15

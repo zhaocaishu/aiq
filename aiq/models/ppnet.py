@@ -102,14 +102,18 @@ class PPNetModel(BaseModel):
         pretrained=None,
         save_dir=None,
         logger=None,
+        industry_weight=1.0,
     ):
         if batch_size != 1:
             raise ValueError(
                 "PPNetModel requires batch_size=1 for daily cross-sections."
             )
+        if not 0 <= industry_weight <= 1:
+            raise ValueError("industry_weight must be between 0 and 1.")
 
         # input args
         self.num_labels = num_labels
+        self.industry_weight = industry_weight
         self.feature_names = feature_names
         self.label_names = label_names
         self.epochs = epochs

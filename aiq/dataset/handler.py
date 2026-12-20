@@ -28,7 +28,7 @@ from aiq.ops import (
 from aiq.utils.module import init_instance_by_config
 
 from .loader import DataLoader
-from .processor import Processor, CSWinsorize, CSNeutralize
+from .processor import Processor, CSDemean, CSWinsorize, CSNeutralize
 
 
 class DataHandler:
@@ -982,7 +982,7 @@ class Alpha158(DataHandler):
             if mode == "test" and proc.fields_group == "label":
                 continue
 
-            if isinstance(proc, CSWinsorize):
+            if isinstance(proc, (CSWinsorize, CSDemean)):
                 df = proc(
                     df,
                     reference_mask=reference_mask,

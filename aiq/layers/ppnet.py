@@ -380,7 +380,18 @@ class PPNet(nn.Module):
         self.prediction_heads = nn.ModuleList(
             [nn.Linear(d_model, 1, bias=False) for _ in range(num_labels)]
         )
-        self.factor_prediction_head = nn.Linear(d_model, num_labels, bias=False)
+        self.industry_prediction_head = nn.Linear(d_model, num_labels, bias=False)
+        self.style_prediction_head = nn.Linear(d_model, num_labels, bias=False)
+
+    @staticmethod
+    def _industry_mean(x, industry_ids):
+        """Return the daily industry mean for each stock."""
+        _, group, counts = torch.unique(
+            industry_ids, return_inverse=True, return_counts=True
+        )
+        sums = x.new_zeros(counts.numel(), x.size(1))
+        sums.index_add_(0, group, x)
+        return (sums / counts[:, None])[group]
 
     @staticmethod
     def _decompose_by_factors(x, stock_factor_basis):
@@ -394,7 +405,7 @@ class PPNet(nn.Module):
         stock_cs_features,
         market_state_features,
         stock_factor_basis,
-        stock_industry_ids=None,
+        stock_industry_ids,
         stock_fund_features=None,
     ):
         # Encode Market Regime
@@ -419,16 +430,18 @@ class PPNet(nn.Module):
             stock_cs_features,
         )
 
-        # Learn common and stock-specific effects separately.
-        common, specific = self._decompose_by_factors(fused_states, stock_factor_basis)
-        factor_scores = self.factor_prediction_head(common)
-        spatial_states = self.spatial_encoder(specific)
+        # Separate industry means from within-industry style effects.
+        common, _ = self._decompose_by_factors(fused_states, stock_factor_basis)
+        industry_states = self._industry_mean(fused_states, stock_industry_ids[:, 0])
+        industry_scores = self.industry_prediction_head(industry_states)
+        style_scores = self.style_prediction_head(common - industry_states)
 
+        # Keep the full context for attention and neutralize only its output.
+        spatial_states = self.spatial_encoder(fused_states)
         specific_scores = torch.cat(
             [head(spatial_states) for head in self.prediction_heads], dim=-1
         )
-        # Nonlinear attention can reintroduce industry and style exposures.
         _, specific_scores = self._decompose_by_factors(
             specific_scores, stock_factor_basis
         )
-        return factor_scores + specific_scores
+        return industry_scores + style_scores + specific_scores
