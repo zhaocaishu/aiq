@@ -317,11 +317,9 @@ class TopKDropoutBacktester(BaseBacktester):
             df.loc[~df[self.universe_col], self.score_col] = np.nan
 
         # Exclude invalid signals and recheck trading restrictions on execution.
-        if "Is_st" in df:
-            df["Is_st"] = df["Is_st"].ne(0).fillna(True)
-            df.loc[df["Is_st"], self.score_col] = np.nan
-        if "Is_suspend" in df:
-            df.loc[df["Is_suspend"].ne(0).fillna(True), self.score_col] = np.nan
+        df["Is_st"] = df["Is_st"].ne(0).fillna(True)
+        invalid_mask = df["Is_st"] | df["Is_suspend"].ne(0).fillna(True)
+        df.loc[invalid_mask, self.score_col] = np.nan
         df[self.date_col] = pd.to_datetime(df[self.date_col]).dt.strftime("%Y-%m-%d")
         full_calendar = sorted(
             set(pd.to_datetime(self.trading_calendar).strftime("%Y-%m-%d"))
@@ -462,7 +460,7 @@ class TopKDropoutBacktester(BaseBacktester):
                 if direction == OrderDir.BUY:
                     if self.universe_col is not None and not row[self.universe_col]:
                         return False
-                    if row.get("Is_st", False):
+                    if row["Is_st"]:
                         return False
                 return exchange.is_stock_tradable(
                     row=row,

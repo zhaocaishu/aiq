@@ -35,7 +35,7 @@ class RiskEvaluator:
         """Build trailing risks on a common calendar, without filling missing quotes.
 
         Signals are assumed to be formed after the close. A 60-return window
-        requires 61 observed adjusted closes. Missing sessions remain missing,
+        requires 61 observed adjusted closes. Suspended sessions remain missing,
         so pct_change never silently turns a multi-session gap into a daily return.
         """
         keys = [self.date_col, self.instrument_col]
@@ -61,6 +61,7 @@ class RiskEvaluator:
         market_var = market_returns.rolling(60, min_periods=60).var()
         frames = []
         for instrument, stock in quotes.groupby(self.instrument_col, sort=False):
+            stock = stock.loc[stock["Is_suspend"].eq(0)]
             stock = stock.set_index(self.date_col).reindex(dates)
 
             def numeric(name):

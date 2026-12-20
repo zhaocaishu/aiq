@@ -207,12 +207,8 @@ class Alpha158(DataHandler):
             (calendar >= first_date) & (calendar <= end_date)
         ]
 
-        original_dates = aligned.index
         aligned = aligned.reindex(instrument_calendar)
-        suspension_mask = ~aligned.index.isin(original_dates)
-        suspension_mask |= (
-            aligned["Is_suspend"].eq(1).to_numpy(dtype=bool, na_value=False)
-        )
+        suspension_mask = aligned["Is_suspend"].ne(0).fillna(True)
         aligned["Instrument"] = df["Instrument"].iloc[0]
         aligned["Is_suspend"] = suspension_mask.astype(np.int8)
 
@@ -254,6 +250,12 @@ class Alpha158(DataHandler):
                 f"{sorted(missing_columns)}"
             )
 
+        for column in ("Is_suspend", "Is_st"):
+            invalid = ~df[column].isin([0, 1])
+            if invalid.any():
+                date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
+                raise ValueError(f"{date} {instrument}: {column} 必须为 0 或 1")
+
         calendar = self._get_calendar_index()
         aligned_frames = [
             self._align_instrument_to_calendar(group, calendar)
@@ -280,10 +282,15 @@ class Alpha158(DataHandler):
         sp = (1.0 / df["Ps_ttm"].replace(0, np.nan)).fillna(0)
 
         # Volume & amount
-        volume = df["Volume"] * 100  # 股
-        amount = df["AMount"] * 1000  # 元
-        vwap = amount / (volume + 1e-12)
-        vwap = vwap.where(df["Is_suspend"] == 0, df["Close"])
+        volume = pd.to_numeric(df["Volume"], errors="coerce").astype(float) * 100
+        amount = pd.to_numeric(df["AMount"], errors="coerce").astype(float) * 1000
+        trading = df["Is_suspend"].eq(0)
+        vwap = amount / volume.where(trading & volume.gt(0))
+        invalid = trading & (~np.isfinite(vwap) | vwap.le(0))
+        if invalid.any():
+            date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
+            raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
+        vwap = vwap.where(trading, df["Close"])
 
         # Adjusted prices
         adj_factor = df["Adj_factor"]
@@ -919,26 +926,20 @@ class Alpha158(DataHandler):
 
         if self.label_price == "close":
             price = df["Close"] * adj_factor
-
-            tradable = df["Is_suspend"].eq(0) & price.notna() & price.gt(0)
-
         elif self.label_price == "vwap":
-            volume = df["Volume"] * 100
-            amount = df["AMount"] * 1000
-
-            vwap = amount / volume.replace(0, np.nan)
+            volume = pd.to_numeric(df["Volume"], errors="coerce").astype(float) * 100
+            amount = pd.to_numeric(df["AMount"], errors="coerce").astype(float) * 1000
+            trading = df["Is_suspend"].eq(0)
+            vwap = amount / volume.where(trading & volume.gt(0))
+            invalid = trading & (~np.isfinite(vwap) | vwap.le(0))
+            if invalid.any():
+                date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
+                raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
             price = vwap * adj_factor
-
-            tradable = (
-                df["Is_suspend"].eq(0)
-                & volume.gt(0)
-                & amount.gt(0)
-                & price.notna()
-                & price.gt(0)
-            )
         else:
             raise ValueError("label_price must be one of {'close', 'vwap'}")
 
+        tradable = df["Is_suspend"].eq(0) & np.isfinite(price) & price.gt(0)
         entry = price.shift(-1)
         entry_valid = tradable & tradable.shift(-1, fill_value=False)
         labels = df[["Instrument", "Date"]].copy()
@@ -1430,9 +1431,11 @@ class MarketAlpha158(Alpha158):
         market_returns = close.pct_change(fill_method=None)
         market_var = market_returns.rolling(60, min_periods=60).var()
 
-        # Calendar rows inserted for suspensions are not observed quotes.
-        daily = raw_data["daily"][["Close", "Adj_factor", "Turnover_rate_f"]]
-        daily = daily.loc[daily.index.isin(raw_data["quote_index"])]
+        # Keep suspended sessions as gaps in the rolling windows.
+        daily = raw_data["daily"]
+        daily = daily[["Close", "Adj_factor", "Turnover_rate_f"]].where(
+            daily["Is_suspend"].eq(0), axis=0
+        )
         frames = []
         for instrument, stock in daily.groupby(level="Instrument", sort=False):
             stock = stock.droplevel("Instrument").reindex(dates)

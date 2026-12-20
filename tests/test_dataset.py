@@ -89,7 +89,7 @@ def test_cs_dataset_matches_ppnet_samples_features_and_labels(tmp_path):
         tmp_path / "universes" / "pool.csv", index=False
     )
     kwargs = dict(
-        data=data,
+        data=data.assign(Is_suspend=0, Is_st=0),
         segments={"valid": (days[1], days[2])},
         split="valid",
         data_dir=str(tmp_path),

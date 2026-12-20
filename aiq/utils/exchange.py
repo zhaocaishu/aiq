@@ -66,7 +66,7 @@ class Exchange:
 
     def check_stock_suspended(self, row: Dict[str, Any]) -> bool:
         """Conservatively treat missing or invalid quotes as suspended."""
-        suspended = row.get("Is_suspend", 0)
+        suspended = row["Is_suspend"]
         if pd.isna(suspended) or suspended != 0:
             return True
 

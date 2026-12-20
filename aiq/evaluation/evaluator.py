@@ -121,6 +121,12 @@ class Evaluator:
         inst_features = DataLoader.load_instruments_features(
             self.data_dir, sorted(instruments), history_start, self.end_time
         )
+        for column in ("Is_suspend", "Is_st"):
+            invalid = ~inst_features[column].isin([0, 1])
+            if invalid.any():
+                date, instrument = inst_features.loc[invalid, key_cols].iloc[0]
+                raise ValueError(f"{date} {instrument}: {column} 必须为 0 或 1")
+
         inst_features[self.date_col] = pd.to_datetime(
             inst_features[self.date_col]
         ).dt.strftime("%Y-%m-%d")
@@ -141,27 +147,15 @@ class Evaluator:
         inst_features = inst_features.loc[
             inst_features[self.date_col].between(self.start_time, self.end_time)
         ].copy()
-        trade_data = (
-            inst_features.reindex(columns=["Volume", "AMount"])
-            .apply(pd.to_numeric, errors="coerce")
-            .astype(float)
-        )
-        volume, amount = trade_data["Volume"], trade_data["AMount"]
-        no_trade = volume.eq(0) & amount.eq(0)
-        if "Is_suspend" not in inst_features:
-            inst_features["Is_suspend"] = no_trade
-        no_trade |= inst_features["Is_suspend"].ne(0).fillna(True)
-        valid_trade = (
-            np.isfinite(volume) & np.isfinite(amount) & volume.gt(0) & amount.gt(0)
-        )
-        vwap = amount / volume.where(valid_trade) * 10
-        invalid_vwap = ~no_trade & (~np.isfinite(vwap) | vwap.le(0))
-        if invalid_vwap.any():
-            date, instrument = inst_features.loc[invalid_vwap, key_cols].iloc[0]
+        volume = pd.to_numeric(inst_features["Volume"], errors="coerce").astype(float)
+        amount = pd.to_numeric(inst_features["AMount"], errors="coerce").astype(float)
+        trading = inst_features["Is_suspend"].eq(0)
+        vwap = amount / volume.where(trading & volume.gt(0)) * 10
+        invalid = trading & (~np.isfinite(vwap) | vwap.le(0))
+        if invalid.any():
+            date, instrument = inst_features.loc[invalid, key_cols].iloc[0]
             raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
-        inst_features["VWAP"] = vwap.mask(no_trade)
-        if "Is_st" not in inst_features:
-            inst_features["Is_st"] = 0
+        inst_features["VWAP"] = vwap
         inst_features = inst_features[
             [
                 self.date_col,
@@ -323,7 +317,10 @@ class Evaluator:
         # all quotes, including missing signals, for portfolio valuation.
         # Each metric handles missing labels after determining its membership.
         metric_mask = (
-            df["IN_UNIVERSE"] & df["Is_st"].eq(0) & np.isfinite(df[self.pred_col])
+            df["IN_UNIVERSE"]
+            & df["Is_suspend"].eq(0)
+            & df["Is_st"].eq(0)
+            & np.isfinite(df[self.pred_col])
         )
         metric_df = df.loc[metric_mask].copy()
         self.risk_results = (
