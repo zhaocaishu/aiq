@@ -220,6 +220,10 @@ class PPNetModel(BaseModel):
 
             if not isinstance(self.criterion, HybridLoss):
                 preds_i, labels_i = preds_i[valid_mask], labels_i[valid_mask]
+            if isinstance(self.criterion, nn.MSELoss):
+                labels_i = (labels_i - labels_i.mean()) / (
+                    labels_i.std(unbiased=False) + 1e-8
+                )
             loss_i = self.criterion(preds_i, labels_i)
             weighted_loss = self.label_weights[label_idx] * loss_i
             total_loss = (

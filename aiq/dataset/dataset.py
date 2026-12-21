@@ -327,12 +327,6 @@ class TSDataset(Dataset):
         # Aggregate feature sequences into a 3D tensor: [Batch, Seq_Len, Features]
         features = np.stack([self._features[sl] for sl in ts_slices])
 
-        # Append ground truth labels if in training/validation mode
-        if self._labels is not None:
-            labels = np.array([self._labels[sl.stop - 1] for sl in ts_slices])
-        else:
-            labels = None
-
         # Split features into functional subsets
         stock_ts_features = features[:, :, self.stock_ts_feature_indices]
         stock_cs_features = features[:, -1, self.stock_cs_feature_indices]
@@ -370,8 +364,8 @@ class TSDataset(Dataset):
             "market_state_features": market_state_features,
         }
 
-        if labels is not None:
-            data_dict["labels"] = zscore(labels)
+        if self._labels is not None:
+            data_dict["labels"] = self._labels[sample_indices]
 
         return data_dict
 

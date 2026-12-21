@@ -319,6 +319,7 @@ class PPNet(nn.Module):
         num_labels,
     ):
         super().__init__()
+        self.use_factor_decomposition = False
 
         # Feature Dimensions
         self.d_temporal_hidden = d_model // 4
@@ -380,8 +381,9 @@ class PPNet(nn.Module):
         self.prediction_heads = nn.ModuleList(
             [nn.Linear(d_model, 1, bias=False) for _ in range(num_labels)]
         )
-        self.industry_prediction_head = nn.Linear(d_model, num_labels, bias=False)
-        self.style_prediction_head = nn.Linear(d_model, num_labels, bias=False)
+        if self.use_factor_decomposition:
+            self.industry_prediction_head = nn.Linear(d_model, num_labels, bias=False)
+            self.style_prediction_head = nn.Linear(d_model, num_labels, bias=False)
 
     @staticmethod
     def _industry_mean(x, industry_ids):
@@ -430,18 +432,22 @@ class PPNet(nn.Module):
             stock_cs_features,
         )
 
-        # Separate industry means from within-industry style effects.
-        common, _ = self._decompose_by_factors(fused_states, stock_factor_basis)
-        industry_states = self._industry_mean(fused_states, stock_industry_ids[:, 0])
-        industry_scores = self.industry_prediction_head(industry_states)
-        style_scores = self.style_prediction_head(common - industry_states)
+        if self.use_factor_decomposition:
+            # Separate industry means from within-industry style effects.
+            common, _ = self._decompose_by_factors(fused_states, stock_factor_basis)
+            industry_states = self._industry_mean(
+                fused_states, stock_industry_ids[:, 0]
+            )
+            industry_scores = self.industry_prediction_head(industry_states)
+            style_scores = self.style_prediction_head(common - industry_states)
 
-        # Keep the full context for attention and neutralize only its output.
+        # Inter-Stock Attention
         spatial_states = self.spatial_encoder(fused_states)
-        specific_scores = torch.cat(
+        predictions = torch.cat(
             [head(spatial_states) for head in self.prediction_heads], dim=-1
         )
-        _, specific_scores = self._decompose_by_factors(
-            specific_scores, stock_factor_basis
-        )
+        if not self.use_factor_decomposition:
+            return predictions
+
+        _, specific_scores = self._decompose_by_factors(predictions, stock_factor_basis)
         return industry_scores + style_scores + specific_scores
