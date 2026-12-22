@@ -343,7 +343,6 @@ class TSDataset(Dataset):
         market_state_features = features[:, :, self.market_feature_indices]
 
         # Data Normalization Pipeline
-        # TS scales are prepared by the handler; retain them across dates and pools.
         stock_cs_features = zscore(stock_cs_features, clip_outlier=True)
         stock_fund_features = zscore(stock_fund_features, clip_outlier=True)
 
@@ -355,7 +354,6 @@ class TSDataset(Dataset):
         # Construct the finalized data payload for model input
         data_dict = {
             "sample_indices": sample_indices.astype(np.int64),
-            "ts_slices": [(s.start, s.stop) for s in ts_slices],
             "stock_industry_ids": stock_industry_ids,
             "stock_factor_basis": stock_factor_basis,
             "stock_ts_features": stock_ts_features,
