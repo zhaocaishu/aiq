@@ -813,6 +813,7 @@ class Alpha158(DataHandler):
         self,
         hf_df: pd.DataFrame,
         timestamp_col: str = "Trade_time",
+        hf_shock_data: Optional[dict] = None,
     ) -> pd.DataFrame:
         """Prepare intraday returns and aggregate one instrument by trading day."""
         bars = hf_df.copy()
@@ -859,23 +860,75 @@ class Alpha158(DataHandler):
         # Match the exact 30-minute endpoint to exclude lunch and overnight gaps.
         horizon = self.HF_WINDOW_BARS * self.HF_BAR_MINUTES
         future_close = close.rename(columns=lambda t: t - horizon).reindex_like(close)
-        ret_30m = (future_close / close - 1).where(ret_5m > 0)
+        ret_30m = future_close / close - 1
 
-        # Weight up bars by excess trading value relative to the same slot.
+        # Compare trading value with the same slot on prior trading days.
         history = amount.where(amount > 0).shift(1)
         median = history.rolling(self.HF_SHOCK_LOOKBACK, min_periods=15).median()
-        weights = (amount / median - 1).clip(lower=0).where(ret_30m.notna())
+        excess_amount = (amount / median - 1).clip(lower=0)
+        weights = excess_amount.where((ret_5m > 0) & ret_30m.notna())
         factor = (ret_30m * weights).sum(axis=1) / weights.sum(axis=1)
         daily_features["CS_HF_UP_SHOCK_RET"] = factor.where(complete).astype("float32")
 
+        instrument = bars["Instrument"].iloc[0]
+        if hf_shock_data is not None:
+            # Keep both directions until the same-slot peer returns are known.
+            dates = complete.index[complete]
+            minutes = close.columns.intersection(close.columns - horizon)
+            hf_shock_data[instrument] = pd.concat(
+                {
+                    "ret": ret_5m.loc[dates, minutes],
+                    "response": ret_30m.loc[dates, minutes],
+                    "weight": excess_amount.loc[dates, minutes],
+                },
+                axis=1,
+            ).astype("float32")
+
         self.hf_feature_names = daily_features.columns.tolist()
         daily_features = daily_features.reset_index()
-        daily_features["Instrument"] = bars["Instrument"].iloc[0]
+        daily_features["Instrument"] = instrument
         return daily_features.dropna(how="all", subset=self.hf_feature_names)
+
+    def _industry_shock_returns(
+        self, feature_df: pd.DataFrame, hf_shock_data: dict
+    ) -> pd.DataFrame:
+        """Measure 30-minute industry-relative returns after high-volume bars."""
+        reference_mask = feature_df["Is_suspend"].eq(0) & feature_df["Is_st"].eq(0)
+        if self.instruments_d is not None:
+            keys = pd.MultiIndex.from_frame(feature_df[["Instrument", "Date"]])
+            reference_mask &= keys.isin(self.instruments_d)
+        peers = feature_df.loc[
+            reference_mask, ["Instrument", "Date", "IND_CLS_L1"]
+        ].dropna()
+        peers["Date"] = pd.to_datetime(peers["Date"])
+        industry = peers.set_index(["Instrument", "Date"])["IND_CLS_L1"]
+        bars = pd.concat(hf_shock_data, names=["Instrument", "Date"])
+        hf_shock_data.clear()
+        industry = industry.reindex(bars.index).dropna()
+        names = ["CS_HF_UP_SHOCK_EXCESS_RET", "CS_HF_DOWN_SHOCK_EXCESS_RET"]
+        result = pd.DataFrame(index=industry.index, columns=names, dtype="float32")
+
+        # Work one date at a time. Both windows use all other valid industry peers.
+        for _, peers in industry.groupby(level="Date", sort=False):
+            day = bars.loc[peers.index]
+            returns = day[["ret", "response"]].astype("float64")
+            groups = returns.groupby(peers)
+            count = groups.transform("size") - 1
+            peer_sum = groups.transform("sum") - returns
+            excess = returns - peer_sum.div(count.where(count >= 2), axis=0)
+
+            for name, sign in zip(names, [1, -1]):
+                weights = day["weight"].where(sign * excess["ret"] > 0)
+                response = (weights * excess["response"]).sum(axis=1)
+                total = weights.sum(axis=1)
+                factor = response / total.where(total > 0)
+                result.loc[peers.index, name] = factor.astype("float32")
+        return result
 
     def _merge_hf_features(self, feature_df: pd.DataFrame) -> pd.DataFrame:
         """Align intraday factors to daily quotes, then build sequences and means."""
         frames = []
+        hf_shock_data = {}
         for instrument in feature_df["Instrument"].unique():
             bars = DataLoader.load_instrument_features(
                 data_dir=self.data_dir,
@@ -891,12 +944,15 @@ class Alpha158(DataHandler):
                     "内缺少5分钟数据"
                 )
 
-            daily = self.extract_hf_features(bars)
+            daily = self.extract_hf_features(bars, hf_shock_data=hf_shock_data)
             if daily.empty:
                 raise ValueError(f"{instrument}: 分钟数据无法生成有效的日级高频特征")
             frames.append(daily)
 
         hf = pd.concat(frames, ignore_index=True)
+        shocks = self._industry_shock_returns(feature_df, hf_shock_data)
+        hf = hf.join(shocks, on=["Instrument", "Date"])
+        self.hf_feature_names.extend(shocks.columns)
         hf["Date"] = hf["Date"].dt.strftime("%Y-%m-%d")
         feature_df = feature_df.merge(hf, on=["Date", "Instrument"], how="left")
         feature_df = feature_df.sort_values(["Instrument", "Date"])
