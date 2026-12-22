@@ -1,11 +1,13 @@
 from .topk_loss import TopKLoss
 from .ic_loss import ICLoss
-from .mr_loss import MarginRankingLoss
+from .pr_loss import PRLoss
 from .hybrid_loss import HybridLoss
+
+MarginRankingLoss = PRLoss
 
 __all__ = [
     "TopKLoss",
     "ICLoss",
-    "MarginRankingLoss",
+    "PRLoss",
     "HybridLoss"
 ]

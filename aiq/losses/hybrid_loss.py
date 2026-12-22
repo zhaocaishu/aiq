@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from .ic_loss import ICLoss
-from .mr_loss import MarginRankingLoss
+from .pr_loss import PRLoss
 
 
 class HybridLoss(nn.Module):
@@ -18,7 +18,7 @@ class HybridLoss(nn.Module):
         self.aux_loss_weight = aux_loss_weight
 
         self.main_loss_fn = ICLoss()
-        self.aux_loss_fn = MarginRankingLoss()
+        self.aux_loss_fn = PRLoss()
 
     def forward(self, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """

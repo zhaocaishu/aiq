@@ -5,11 +5,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class MarginRankingLoss(nn.Module):
+class PRLoss(nn.Module):
     """Pairwise ranking loss for one daily cross-section.
 
     Compare the predicted TopK with the next K stocks. Weight each pair by
-    the absolute difference in winsorized returns.
+    the absolute difference in cross-sectional return percentile ranks.
     """
 
     def __init__(self, top_k: int = 30):
@@ -31,9 +31,9 @@ class MarginRankingLoss(nn.Module):
         pair_i: torch.Tensor,
         pair_j: torch.Tensor,
         preds: torch.Tensor,
-        targets: torch.Tensor,
+        target_ranks: torch.Tensor,
     ) -> torch.Tensor:
-        diff_r = (targets[pair_i] - targets[pair_j]).detach()
+        diff_r = target_ranks[pair_i] - target_ranks[pair_j]
         diff_s = preds[pair_i] - preds[pair_j]
 
         weights = diff_r.abs()
@@ -72,11 +72,19 @@ class MarginRankingLoss(nn.Module):
         if not valid_pairs.any():
             return preds.sum() * 0.0
 
-        # Winsorize on the full cross-section, including stocks outside the pairs.
-        limits = torch.quantile(targets[valid], targets.new_tensor([0.01, 0.99]))
-        targets = targets.clamp(min=limits[0], max=limits[1])
+        # Equal returns share the midpoint of their cross-sectional ranks.
+        valid_targets = targets[valid]
+        _, groups, counts = torch.unique(
+            valid_targets, sorted=True, return_inverse=True, return_counts=True
+        )
+        first_ranks = counts.cumsum(dim=0) - counts
+        midranks = first_ranks + (counts - 1).to(dtype) / 2
+        target_ranks = torch.zeros_like(targets)
+        target_ranks[valid] = midranks[groups] / (valid_targets.numel() - 1)
 
         centered_preds = preds - preds[valid].mean()
         variance = centered_preds[valid].square().mean()
         preds = centered_preds / variance.clamp_min(1e-8).sqrt()
-        return self._pair_loss(pair_i[valid_pairs], pair_j[valid_pairs], preds, targets)
+        return self._pair_loss(
+            pair_i[valid_pairs], pair_j[valid_pairs], preds, target_ranks
+        )
