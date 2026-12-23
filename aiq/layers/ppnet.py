@@ -346,7 +346,7 @@ class PPNet(nn.Module):
         self.data_embedding = DataEmbedding(
             c_in=d_ts_feat,
             d_model=self.d_temporal_hidden,
-            dropout=dropout,
+            dropout=0.1,
         )
         self.temporal_layers = nn.Sequential(
             *[
