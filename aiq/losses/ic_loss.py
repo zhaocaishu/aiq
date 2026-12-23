@@ -8,12 +8,11 @@ class ICLoss(nn.Module):
     """
     Information Coefficient Loss for Stock Selection.
 
-    By default, compute Pearson IC against returns winsorized at the 1st and
-    99th percentiles. With rank_targets=True, use return percentile ranks,
-    assigning the average rank to tied returns.
+    By default, compute Pearson IC against Blom normal scores of daily returns.
+    With rank_targets=False, winsorize returns at the 1st and 99th percentiles.
     """
 
-    def __init__(self, epsilon: float = 1e-8, rank_targets: bool = False):
+    def __init__(self, epsilon: float = 1e-8, rank_targets: bool = True):
         super().__init__()
         if not math.isfinite(epsilon) or epsilon <= 0:
             raise ValueError("epsilon must be finite and greater than zero")
@@ -55,10 +54,12 @@ class ICLoss(nn.Module):
             return preds.sum() * 0.0
 
         if self.rank_targets:
+            # Blom's transform uses one-based ranks, averaged across ties.
             sorted_targets = targets.sort().values
-            first = torch.searchsorted(sorted_targets, targets)
-            last = torch.searchsorted(sorted_targets, targets, right=True) - 1
-            targets = (first + last).to(dtype) / (2 * (N - 1))
+            first = torch.searchsorted(sorted_targets, targets) + 1
+            last = torch.searchsorted(sorted_targets, targets, right=True)
+            ranks = (first + last).to(dtype) / 2
+            targets = torch.special.ndtri((ranks - 0.375) / (N + 0.25))
         else:
             limits = torch.quantile(targets, targets.new_tensor([0.01, 0.99]))
             targets = targets.clamp(min=limits[0], max=limits[1])
