@@ -29,12 +29,11 @@ class PositionalEmbedding(nn.Module):
 class TokenEmbedding(nn.Module):
     def __init__(self, c_in, d_model):
         super(TokenEmbedding, self).__init__()
-        padding = 1 if torch.__version__ >= "1.5.0" else 2
         self.token_conv = nn.Conv1d(
             in_channels=c_in,
             out_channels=d_model,
             kernel_size=3,
-            padding=padding,
+            padding=1,
             padding_mode="replicate",
             bias=False,
         )
