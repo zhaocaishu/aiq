@@ -326,6 +326,10 @@ class RiskEvaluator:
 
     def format_report(self, tables):
         yearly = self.summarize(tables, period="Y")
+        if yearly["attribution"].empty:
+            return "无可评估样本。"
+
+        warnings = []
 
         def render(frame, columns, percentages=()):
             if frame.empty:
@@ -334,16 +338,13 @@ class RiskEvaluator:
             for column in columns:
                 if column in ("Period", "Factor"):
                     continue
-                if column.endswith("Days"):
-                    frame[column] = frame[column].map(lambda x: str(int(x)))
-                else:
-                    frame[column] = frame[column].map(
-                        lambda x: (
-                            "--"
-                            if not np.isfinite(x)
-                            else (f"{x:.2%}" if column in percentages else f"{x:.4f}")
-                        )
+                frame[column] = frame[column].map(
+                    lambda x: (
+                        "--"
+                        if not np.isfinite(x)
+                        else (f"{x:.2%}" if column in percentages else f"{x:.4f}")
                     )
+                )
             return frame.to_markdown(
                 index=False,
                 disable_numparse=True,
@@ -353,90 +354,74 @@ class RiskEvaluator:
                 ),
             )
 
+        def render_exposures(frame):
+            if frame.empty:
+                return "无可评估样本。"
+            styles = frame["Factor"].isin(self.FACTORS)
+            industries = (
+                frame.loc[~styles]
+                .dropna(subset=["Exposure"])
+                .sort_values("Exposure", key=abs, ascending=False, kind="stable")
+                .groupby("Period")
+                .head(5)
+            )
+            rows = pd.concat([frame.loc[styles], industries]).sort_values(
+                "Period", kind="stable"
+            )
+            return render(rows, ["Period", "Factor", "Exposure"])
+
         def render_groups(frame):
             if not frame.empty:
                 frame = frame.loc[frame["Factor"].isin(self.FACTORS)]
             if frame.empty:
                 return "无可评估样本。"
 
-            periods = yearly["attribution"].get("Period", frame["Period"].unique())
+            periods = yearly["attribution"]["Period"]
             keys = ["Period", "Factor"]
             rows = pd.MultiIndex.from_product([periods, self.FACTORS], names=keys)
             quantiles = ["Q1", "Q2", "Q3", "Q4", "Q5"]
             columns = (keys if len(periods) > 1 else ["Factor"]) + quantiles
-            sections = [
-                "每日按各因子从低到高分为 Q1–Q5，按年取日均值。"
-                "HighExcess 为组内预测分前 20% 相对组均值的超额收益，同分并列。"
-            ]
-            for metric in ("RankIC", "HighExcess"):
-                matrix = frame.pivot(index=keys, columns="Group", values=metric)
-                matrix = matrix.add_prefix("Q").reindex(index=rows, columns=quantiles)
-                percentages = quantiles if metric == "HighExcess" else ()
-                sections.append(f"##### {metric}")
-                sections.append(render(matrix.reset_index(), columns, percentages))
+            matrix = frame.pivot(index=keys, columns="Group", values="HighExcess")
+            matrix = matrix.add_prefix("Q").reindex(index=rows, columns=quantiles)
 
             # Attribution has one row per signal date, even when a factor has no groups.
             expected = len(tables["attribution"]) * len(self.FACTORS) * len(quantiles)
-            if frame[["RankICDays", "HighExcessDays"]].sum().min() < expected:
-                sections.append("部分分组或指标缺少有效日期，均值仅统计有效日期。")
-            coverage = frame[["LabelCoverage", "HighLabelCoverage", "LowLabelCoverage"]]
-            min_coverage = coverage.min().min()
-            if min_coverage < 0.99:
-                sections.append(
-                    f"部分分组的年均标签覆盖率低于 99%，最低为 {min_coverage:.2%}。"
-                )
-            return "\n\n".join(sections)
+            if frame["HighExcessDays"].sum() < expected:
+                warnings.append("部分分组缺少有效日期，均值仅统计有效日期。")
+            coverage = frame[["LabelCoverage", "HighLabelCoverage"]].min().min()
+            if coverage < 0.99:
+                warnings.append(f"组内年均标签覆盖率最低为 {coverage:.2%}。")
+            return render(matrix.reset_index(), columns, quantiles)
 
-        exposures = render(
-            yearly["exposures"],
-            [
-                "Period",
-                "Factor",
-                "ScoreCorr",
-                "Exposure",
-                "PoolCoverage",
-                "TopCoverage",
-                "ExposureDays",
-                "ScoreCorrDays",
-            ],
-            ("PoolCoverage", "TopCoverage"),
-        )
+        exposures = render_exposures(yearly["exposures"])
         groups = render_groups(yearly["groups"])
-        attribution_columns = [
-            "Period",
-            "PoolExcessReturn",
-            *self.CONTRIBUTIONS,
-            "RawRankIC",
-            "ResidualRankIC",
-            "PoolCoverage",
-            "TopCoverage",
-            "Days",
-            "PoolExcessReturnDays",
-        ]
+        returns = ("PoolExcessReturn", *self.CONTRIBUTIONS)
         attribution = render(
-            yearly["attribution"],
-            attribution_columns,
-            ("PoolExcessReturn", *self.CONTRIBUTIONS, "PoolCoverage", "TopCoverage"),
+            yearly["attribution"], ["Period", *returns, "ResidualRankIC"], returns
         )
-        status = tables["attribution"]
-        status_text = (
-            ", ".join(
-                f"{name}={count}"
-                for name, count in status["Status"].value_counts().items()
-            )
-            if not status.empty
-            else "无样本"
-        )
+        for name, label in (("exposures", "暴露"), ("attribution", "归因")):
+            frame = yearly[name]
+            if not frame.empty:
+                coverage = frame[["PoolCoverage", "TopCoverage"]].min().min()
+                if coverage < 0.99:
+                    warnings.append(f"{label}样本年均覆盖率最低为 {coverage:.2%}。")
+        reasons = {
+            "insufficient_samples": "样本不足",
+            "no_observed_top": "入选股票无有效样本",
+            "rank_deficient": "回归矩阵秩不足",
+        }
+        for status, count in tables["attribution"]["Status"].value_counts().items():
+            if status != "ok":
+                warnings.append(f"{count} 天因{reasons[status]}未归因。")
+
+        notice = "\n\n" + "".join(warnings) if warnings else ""
         return (
-            "#### 预测风险暴露\n\n按年汇总每日暴露。连续变量以标准差为单位，行业暴露以权重差的小数表示。\n"
-            "RESVOL60 为 60 日市场回归残差波动率，LTURN20 为 20 日平均自由流通换手率的自然对数。"
-            f"VOL20 仅用于暴露和组内评估。\n\n{exposures}\n\n"
-            f"#### 同风险组内评估\n\n{groups}\n\n"
-            f"#### Top{self.top_k} 收益归因\n\n按年汇总每日归因均值，未扣费、未年化。\n\n{attribution}\n\n"
-            f"各归因状态的日期数为 {status_text}。\n\n"
-            "TopK 先选后过滤，缺失不补选。归因基于风险和标签均完整的样本，"
-            "其 PoolExcessReturn 可能与全池值不同。PoolCoverage 和 TopCoverage "
-            "在暴露表中指风险覆盖率，在归因表中指风险和标签的共同覆盖率。\n\n"
-            "行业贡献和 Residual 取决于所选风险模型。本表解释信号组合的标签收益。"
-            "标签持有期重叠，报告仅提供描述性统计。"
+            "#### 预测风险暴露\n\n风格暴露以标准差为单位。RESVOL60 为 60 日市场回归残差波动率，"
+            "LTURN20 为 20 日平均自由流通换手率的自然对数。行业暴露为权重差，"
+            f"每年仅列出年均暴露绝对值最大的 5 个行业。\n\n{exposures}\n\n"
+            "#### 同风险组内评估\n\n每日按单个因子从低到高分为 Q1–Q5。"
+            f"HighExcess 为组内预测分前 20% 相对组均值的超额收益，同分并列。\n\n{groups}\n\n"
+            f"#### Top{self.top_k} 收益归因\n\n按年取每日标签收益归因均值，未扣费、未年化。"
+            "先选股再剔除风险或标签缺失的样本，不补选。归因池超额可能与全池不同。"
+            f"\n\n{attribution}{notice}"
         )

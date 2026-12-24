@@ -56,6 +56,7 @@ class Evaluator:
             label_col=label_col,
         )
         self.risk_results = None
+        self.topk_results = None
 
         self.trading_calendar = DataLoader.load_calendar(
             self.data_dir,
@@ -222,7 +223,9 @@ class Evaluator:
     def _compute_topk_stats(self, group: pd.DataFrame) -> dict:
         """Select before filtering labels; report statistics on observed labels."""
         k = self.top_k
-        ranked_pred = group.sort_values(self.pred_col, ascending=False, kind="stable")
+        ranked_pred = group.sort_values(
+            [self.pred_col, self.instrument_col], ascending=[False, True], kind="stable"
+        )
         top_pred = ranked_pred.iloc[:k]
         observed = top_pred.loc[np.isfinite(top_pred[self.label_col])]
         reference = group.loc[np.isfinite(group[self.label_col])]
@@ -232,7 +235,6 @@ class Evaluator:
             f"MeanReturnSpread@Top{k}": np.nan,
             f"IndexExcessReturn@Top{k}": np.nan,
             f"MeanReturn@Top{k}": np.nan,
-            f"WinRate@Top{k}": np.nan,
             f"TopHitRate@Top{k}": np.nan,
             f"WorstHitRate@Top{k}": np.nan,
             f"LabelCoverage@Top{k}": (
@@ -261,9 +263,6 @@ class Evaluator:
         stats[f"IndexExcessReturn@Top{k}"] = (
             benchmark_observed[self.label_col] - benchmark_observed["BENCH_RET_5D"]
         ).mean()
-        stats[f"WinRate@Top{k}"] = (
-            benchmark_observed[self.label_col] > benchmark_observed["BENCH_RET_5D"]
-        ).mean()
 
         # Undersized pools and constant labels cannot distinguish the two tails.
         if len(reference) >= 2 * k and reference[self.label_col].nunique() > 1:
@@ -284,13 +283,17 @@ class Evaluator:
         stats["Q10-Q1"] = stats["Q10"] - stats["Q1"]
         return stats
 
-    def _compute_monthly_ic(self, daily_rank_ic: pd.Series) -> pd.DataFrame:
-        daily_ic = pd.DataFrame({"RankIC": daily_rank_ic})
-        months = pd.to_datetime(daily_ic.index).strftime("%Y-%m")
-        monthly_ic = daily_ic.groupby(months).mean()
-        monthly_ic["Days"] = daily_ic["RankIC"].groupby(months).count()
-        monthly_ic.index.name = "Month"
-        return monthly_ic.reset_index()
+    def _compute_monthly_stats(self, daily_rank_ic: pd.Series) -> pd.DataFrame:
+        daily = self.topk_results[
+            ["PoolExcessReturn", "MeanReturnSpread", "MeanReturnShortfall"]
+        ].copy()
+        daily.insert(0, "RankIC", daily_rank_ic)
+        if self.risk_results is not None:
+            attribution = self.risk_results["attribution"]
+            if not attribution.empty and attribution["Residual"].notna().any():
+                daily["Residual"] = attribution.set_index(self.date_col)["Residual"]
+        months = pd.to_datetime(daily.index).strftime("%Y-%m")
+        return daily.groupby(months).mean().rename_axis("Month").reset_index()
 
     @staticmethod
     def _format_value(value: float, percentage: bool = False) -> str:
@@ -342,29 +345,32 @@ class Evaluator:
         rank_ic = daily_rank_ic.mean()
         rank_ic_std = daily_rank_ic.std()
         rank_icir = rank_ic / rank_ic_std if rank_ic_std > 1e-12 else np.nan
-        monthly_ic = self._compute_monthly_ic(daily_rank_ic)
 
         # 2. TopK selection and decile membership must not depend on whether a
         # future label is observable. Missing labels never trigger replacements.
         if metric_df.empty:
-            topk_stats = self._compute_topk_stats(metric_df)
+            daily_topk_stats = pd.DataFrame(
+                columns=list(self._compute_topk_stats(metric_df)),
+                index=metric_dates,
+                dtype=float,
+            )
             daily_quantile_returns = pd.DataFrame(
                 columns=[f"Q{i}" for i in range(1, 11)] + ["Q10-Q1"],
                 dtype=float,
             )
         else:
+            groups = metric_df.groupby(self.date_col, sort=True)
             daily_topk_stats = pd.DataFrame(
-                metric_df.groupby(self.date_col)
-                .apply(self._compute_topk_stats)
-                .tolist()
+                [self._compute_topk_stats(group) for _, group in groups],
+                index=metric_dates,
             )
-            topk_stats = daily_topk_stats.mean().to_dict()
             daily_quantile_returns = pd.DataFrame(
-                metric_df.groupby(self.date_col)
-                .apply(self._compute_quantile_returns)
-                .tolist()
+                [self._compute_quantile_returns(group) for _, group in groups]
             )
 
+        daily_topk_stats.columns = daily_topk_stats.columns.str.split("@").str[0]
+        self.topk_results = daily_topk_stats
+        monthly = self._compute_monthly_stats(daily_rank_ic)
         quantile_returns = pd.DataFrame(
             {
                 "MeanReturn": daily_quantile_returns.mean(),
@@ -373,12 +379,6 @@ class Evaluator:
         )
         quantile_returns.index.name = "Quantile"
 
-        self.logger.info(
-            "标签收益诊断：按日等权平均，未扣费、未年化；"
-            "TopK 仅统计已选股票中标签可观测的部分，详见 LabelCoverage；"
-            "TopHitRate/WorstHitRate 要求至少 2K 个标签可观测的候选股票。"
-        )
-
         # 3. Portfolio Stats
         portfolio_stats = self.backtester.run(df)
 
@@ -386,11 +386,16 @@ class Evaluator:
 
         # 4. Keep display formatting separate from the numeric statistics.
         rank_table = self._format_metrics({"RankIC": rank_ic, "RankICIR": rank_icir})
-        topk_display = {
-            name.split("@", 1)[0]: value for name, value in topk_stats.items()
-        }
+        topk_metrics = (
+            "PoolExcessReturn",
+            "MeanReturnShortfall",
+            "MeanReturnSpread",
+            "MeanReturn",
+            "TopHitRate",
+            "WorstHitRate",
+        )
         topk_table = self._format_metrics(
-            topk_display, percentage_metrics=tuple(topk_display)
+            daily_topk_stats[list(topk_metrics)].mean().to_dict(), topk_metrics
         )
         portfolio_display = {
             name: portfolio_stats.get(name, np.nan)
@@ -421,26 +426,42 @@ class Evaluator:
         quantile_table = quantile_display.to_markdown(
             index=False, disable_numparse=True, colalign=("left", "right", "right")
         )
-        monthly_display = monthly_ic.copy()
-        monthly_display["RankIC"] = monthly_display["RankIC"].map(self._format_value)
-        monthly_table = monthly_display.to_markdown(
+        for col in monthly.columns[1:]:
+            monthly[col] = monthly[col].map(
+                lambda value: self._format_value(value, percentage=col != "RankIC")
+            )
+        monthly_table = monthly.to_markdown(
             index=False,
             disable_numparse=True,
-            colalign=("left", "right", "right") if not monthly_display.empty else None,
+            colalign=(
+                ("left",) + ("right",) * (len(monthly.columns) - 1)
+                if not monthly.empty
+                else None
+            ),
         )
+        warnings = []
+        missing_dates = len(set(self.trading_calendar) - set(metric_dates))
+        if missing_dates:
+            warnings.append(f"{missing_dates} 个交易日无有效预测，未计入模型统计。")
+        coverage = daily_topk_stats["LabelCoverage"]
+        incomplete = coverage.lt(1).sum()
+        if incomplete:
+            warnings.append(
+                f"{incomplete} 个交易日的入选股票标签不全，日均覆盖率为 {coverage.mean():.2%}，缺失不补选。"
+            )
+        notice = "\n\n" + "".join(warnings) if warnings else ""
         sections = [
             "## 模型评测",
             "按信号日评估预测分数。标签收益未扣费、未年化，表中 -- 表示无法计算。",
-            f"### Top{self.top_k} 选股表现\n\n{topk_table}",
-            f"PoolExcessReturn 相对当日有效预测池，IndexExcessReturn 相对指数 {self.benchmark}。"
-            "LabelCoverage 为入选股票的标签覆盖率，收益仅统计标签可观测的股票。",
-            f"MeanReturnShortfall 为入选股票相对 {self.downside_threshold:.2%} 收益阈值的平均缺口。"
-            "达到阈值的股票计零，按组内全部可观测标签取平均，越低越好。"
-            f"MeanReturnSpread 为前 {self.top_k} 名减去第 {self.top_k + 1}–{2 * self.top_k} 名"
-            "的等权平均收益差，越高表示头部筛选带来的收益越多。",
+            f"### Top{self.top_k} 选股表现\n\n{topk_table}{notice}",
+            "PoolExcessReturn 相对当日有效预测池。"
+            f"MeanReturnShortfall 为入选股票低于 {self.downside_threshold:.2%} 的平均缺口，达标计零。"
+            f"MeanReturnSpread 为前 {self.top_k} 名减去紧随其后的 {self.top_k} 只股票的等权收益差。"
+            "TopHitRate 和 WorstHitRate 分别为入选且标签可观测的股票中，"
+            f"未来收益排在候选池前 {self.top_k} 名和后 {self.top_k} 名的比例。",
             f"### 排序能力\n\n{rank_table}\n\nRankICIR 未年化。",
             f"### 十分组收益\n\n{quantile_table}\n\nQ1 预测分最低，Q10 最高。Days 为有效日期数。",
-            f"### 月度 RankIC\n\n{monthly_table}",
+            f"### 月度选股表现\n\n{monthly_table}",
         ]
         if self.risk_results is not None:
             sections.extend(
