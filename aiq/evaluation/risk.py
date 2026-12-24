@@ -10,8 +10,9 @@ class RiskEvaluator:
     No significance statistics are reported because forward labels overlap.
     """
 
-    FACTORS = ("SIZE", "VOL20", "TURN20", "BETA60", "REV5", "MOM60")
-    CONTRIBUTIONS = ("Industry", *FACTORS, "Residual")
+    ATTRIBUTION_FACTORS = ("SIZE", "BETA60", "RESVOL60", "LTURN20", "REV5", "MOM60")
+    FACTORS = (*ATTRIBUTION_FACTORS, "VOL20")
+    CONTRIBUTIONS = ("Industry", *ATTRIBUTION_FACTORS, "Residual")
 
     def __init__(
         self,
@@ -59,6 +60,7 @@ class RiskEvaluator:
         )
         market_returns = market_close.pct_change(fill_method=None)
         market_var = market_returns.rolling(60, min_periods=60).var()
+        market_var = market_var.where(market_var.gt(1e-12))
         frames = []
         for instrument, stock in quotes.groupby(self.instrument_col, sort=False):
             stock = stock.loc[stock["Is_suspend"].eq(0)]
@@ -74,15 +76,16 @@ class RiskEvaluator:
             returns = price.pct_change(fill_method=None)
             cap = numeric("Circ_mv")
             turnover = numeric("Turnover_rate_f")
+            turn20 = turnover.where(turnover.ge(0)).rolling(20, min_periods=20).mean()
+            rolling_returns = returns.rolling(60, min_periods=60)
             risk = pd.DataFrame(index=dates)
             risk["SIZE"] = np.log(cap.where(cap.gt(0)))
             risk["VOL20"] = returns.rolling(20, min_periods=20).std()
-            risk["TURN20"] = (
-                turnover.where(turnover.ge(0)).rolling(20, min_periods=20).mean()
-            )
-            risk["BETA60"] = returns.rolling(60, min_periods=60).cov(
-                market_returns
-            ) / market_var.where(market_var.gt(1e-12))
+            risk["LTURN20"] = np.log(turn20.where(turn20.gt(0)))
+            risk["BETA60"] = rolling_returns.cov(market_returns) / market_var
+            # Market-model residual variance over the same window as beta.
+            residual_var = rolling_returns.var() - risk["BETA60"].pow(2) * market_var
+            risk["RESVOL60"] = np.sqrt(residual_var.clip(lower=0))
             # Exclude the five most recent sessions from momentum.
             risk["REV5"] = 1 - price / price.shift(5)
             risk["MOM60"] = price.shift(5) / price.shift(60) - 1
@@ -190,6 +193,7 @@ class RiskEvaluator:
         return rows
 
     def _attribution(self, group, selected, risks):
+        risks = risks[list(self.ATTRIBUTION_FACTORS)]
         valid = (
             risks.notna().all(axis=1)
             & group["INDUSTRY"].notna()
@@ -216,7 +220,7 @@ class RiskEvaluator:
             return result
         industry = pd.get_dummies(pool["INDUSTRY"], drop_first=True, dtype=float)
         z = risks.loc[valid]
-        active = [name for name in self.FACTORS if z[name].std(ddof=0) > 1e-12]
+        active = [name for name in z if z[name].std(ddof=0) > 1e-12]
         x = np.column_stack(
             [np.ones(len(pool)), industry.to_numpy(), z[active].to_numpy()]
         )
@@ -240,7 +244,7 @@ class RiskEvaluator:
                 else np.nan
             ),
         )
-        result.update({name: 0.0 for name in self.FACTORS})
+        result.update({name: 0.0 for name in z})
         result.update(dict(zip(active, contributions[offset:])))
         result["ReconstructionError"] = result["PoolExcessReturn"] - sum(
             result[name] for name in self.CONTRIBUTIONS
@@ -424,7 +428,9 @@ class RiskEvaluator:
             else "无样本"
         )
         return (
-            f"#### 预测风险暴露\n\n按年汇总每日暴露。连续变量以标准差为单位，行业暴露以权重差的小数表示。\n\n{exposures}\n\n"
+            "#### 预测风险暴露\n\n按年汇总每日暴露。连续变量以标准差为单位，行业暴露以权重差的小数表示。\n"
+            "RESVOL60 为 60 日市场回归残差波动率，LTURN20 为 20 日平均自由流通换手率的自然对数。"
+            f"VOL20 仅用于暴露和组内评估。\n\n{exposures}\n\n"
             f"#### 同风险组内评估\n\n{groups}\n\n"
             f"#### Top{self.top_k} 收益归因\n\n按年汇总每日归因均值，未扣费、未年化。\n\n{attribution}\n\n"
             f"各归因状态的日期数为 {status_text}。\n\n"
