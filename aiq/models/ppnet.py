@@ -14,6 +14,12 @@ from aiq.losses import TopKLoss, HybridLoss, ICLoss
 from .base import BaseModel
 
 
+def _format_duration(duration: float) -> str:
+    minutes, seconds = divmod(int(duration), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
 class CyclicPhaseOffsetSampler(Sampler):
     """按预测周期轮换训练日期，每个 epoch 内的标签窗口互不重叠。
 
@@ -249,8 +255,7 @@ class PPNetModel(BaseModel):
             shuffle=False,
         )
 
-        train_steps_epoch = len(train_loader)
-        num_training_steps = self.epochs * train_steps_epoch
+        num_training_steps = self.epochs * len(train_loader)
 
         # Optimizer
         if self.use_muon:
@@ -277,37 +282,36 @@ class PPNetModel(BaseModel):
             num_training_steps=num_training_steps,
         )
 
-        # Step-based early stopping
-        patience_steps = self.early_stopping_patience * train_steps_epoch
+        # Validate once per epoch and count patience in validation epochs.
         best_val_loss = float("inf")
-        best_step = 0
+        best_epoch = 0
+        patience = self.early_stopping_patience
+        epochs_without_improvement = 0
         global_step = 0
-        val_check_interval = max(500, train_steps_epoch // 2)
-        last_val_step = -1
-        val_loss = None
-        stop_training = False
-
-        # Warmup-safe + early-stop protection
         min_train_steps_before_stop = max(
             self.warmup_steps, int(0.1 * num_training_steps)
         )
 
+        # The sampler rotates through phases of slightly different lengths.
+        remaining_batches = sum(
+            len(range(epoch % self.train_stride, len(train_dataset), self.train_stride))
+            for epoch in range(self.epochs)
+        )
+        log_interval = 100
+        val_times = []
+        start_time = time.perf_counter()
+
         for epoch in range(self.epochs):
             train_sampler.set_epoch(epoch)
             train_steps_epoch = len(train_loader)
-
+            epoch_label = f"[Epoch {epoch + 1}/{self.epochs}]"
             self.model.train()
 
-            iter_count = 0
-            time_now = time.time()
-
+            epoch_start = time.perf_counter()
             train_losses = []
 
-            for i, batch_dict in enumerate(train_loader):
-                # 检查是否需要停止训练
-                if stop_training:
-                    break
-
+            for step, batch_dict in enumerate(train_loader, start=1):
+                remaining_batches -= 1
                 batch_factor_basis = self.to_device(batch_dict["stock_factor_basis"])
                 batch_industry_ids = self.to_device(batch_dict["stock_industry_ids"])
                 batch_ts_features = self.to_device(batch_dict["stock_ts_features"])
@@ -348,85 +352,70 @@ class PPNetModel(BaseModel):
                 )
 
                 loss = self.compute_loss(outputs, batch_labels)
-                if loss is not None:
-                    iter_count += 1
-                    global_step += 1
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), 3.0)
-                    optimizer.step()
-                    lr_scheduler.step()
+                if loss is None:
+                    continue
 
-                    train_losses.append(loss.item())
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 3.0)
+                cur_lr = optimizer.param_groups[0]["lr"]
+                optimizer.step()
+                lr_scheduler.step()
+                global_step += 1
+                train_losses.append(loss.item())
 
-                # Log training progress
-                if (i + 1) % 100 == 0 and iter_count > 0:
-                    speed = (time.time() - time_now) / iter_count
-                    left_time = speed * (
-                        (self.epochs - epoch - 1) * train_steps_epoch
-                        + (train_steps_epoch - i - 1)
-                    )
-                    cur_lr = optimizer.param_groups[0]["lr"]
+                if len(train_losses) % log_interval == 0 and step < train_steps_epoch:
+                    avg_loss = np.mean(train_losses[-log_interval:])
+                    speed = (time.perf_counter() - epoch_start) / step
+                    eta = speed * remaining_batches
+                    if val_times:
+                        eta += np.mean(val_times) * (self.epochs - epoch)
+                    eta_text = _format_duration(eta)
+                    if val_dataset is not None and not val_times:
+                        eta_text += " (training only)"
                     self.logger.info(
-                        f"[Epoch {epoch+1}/{self.epochs}][Step {global_step}] "
-                        f"LR: {cur_lr:.6e}, Train Loss: {loss.item():.6f}, "
-                        f"Speed: {speed:.2f}s/iter, ETA: {int(left_time)}s"
+                        f"{epoch_label} [Step {step}/{train_steps_epoch}] "
+                        f"[Global Step {global_step}] Avg Loss: {avg_loss:.6f} | "
+                        f"LR: {cur_lr:.6e} | Speed: {speed:.2f}s/iter | "
+                        f"ETA: {eta_text}"
                     )
-                    iter_count = 0
-                    time_now = time.time()
-
-                # Step-based validation check
-                if (
-                    val_dataset is not None
-                    and global_step > 0
-                    and global_step != last_val_step
-                    and (
-                        global_step % val_check_interval == 0
-                        or i == train_steps_epoch - 1
-                    )
-                ):
-
-                    val_loss = self.eval(val_dataset)
-                    last_val_step = global_step
-                    steps_since_best = global_step - best_step
-                    msg = f"[Step {global_step}] Validation Loss: {val_loss:.8f}"
-
-                    if val_loss < best_val_loss:
-                        best_val_loss = val_loss
-                        best_step = global_step
-                        self.best_model_state = copy.deepcopy(self.model.state_dict())
-                        msg += f" | 🔥 New Best at Step {best_step}"
-                    else:
-                        msg += f" | 😐 No improvement, {steps_since_best}/{patience_steps} steps"
-
-                        # Warmup-safe early stop
-                        if (
-                            global_step > min_train_steps_before_stop
-                            and steps_since_best >= patience_steps
-                        ):
-                            msg += " | ⏹ Early stopping triggered"
-                            stop_training = True
-
-                    self.logger.info(msg)
-
-                    self.model.train()
 
             if not train_losses:
-                self.logger.warning(
-                    f"[Epoch {epoch+1}/{self.epochs}] No valid training labels."
-                )
+                self.logger.warning(f"{epoch_label} No valid training labels.")
                 continue
 
-            train_loss = np.mean(train_losses)
+            train_time = time.perf_counter() - epoch_start
+            msg = (
+                f"{epoch_label} [Global Step {global_step}] "
+                f"Train Loss: {np.mean(train_losses):.6f} | Train Time: {train_time:.1f}s"
+            )
+            stop_training = False
             if val_dataset is not None:
-                self.logger.info(
-                    f"[Epoch {epoch+1}/{self.epochs}] "
-                    f"Train Loss: {train_loss:.6f}, Val Loss: {val_loss:.6f}"
-                )
-            else:
-                self.logger.info(
-                    f"[Epoch {epoch+1}/{self.epochs}] Train Loss: {train_loss:.6f}"
-                )
+                val_start = time.perf_counter()
+                val_loss = self.eval(val_dataset)
+                val_times.append(time.perf_counter() - val_start)
+                self.model.train()
+                msg += f" | Val Loss: {val_loss:.6f} | Val Time: {val_times[-1]:.1f}s"
 
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    best_epoch = epoch + 1
+                    epochs_without_improvement = 0
+                    self.best_model_state = copy.deepcopy(self.model.state_dict())
+                    msg += " | 🔥 New best"
+                else:
+                    epochs_without_improvement = min(
+                        epochs_without_improvement + 1, patience
+                    )
+                    msg += f" | 😐 Patience: {epochs_without_improvement}/{patience}"
+                    if epochs_without_improvement >= patience:
+                        stop_training = global_step > min_train_steps_before_stop
+                        msg += (
+                            " | Early stopping"
+                            if stop_training
+                            else " | Early stopping deferred"
+                        )
+
+            self.logger.info(msg)
             if stop_training:
                 break
 
@@ -437,8 +426,10 @@ class PPNetModel(BaseModel):
         if self.best_model_state is not None:
             self.model.load_state_dict(self.best_model_state)
             self.logger.info(
-                f"Best model restored from step {best_step}, val_loss {best_val_loss:.8f}"
+                f"Best model restored from epoch {best_epoch} | Val Loss: {best_val_loss:.6f}"
             )
+        total_time = time.perf_counter() - start_time
+        self.logger.info(f"Total training time: {_format_duration(total_time)}")
 
     def eval(self, val_dataset: Dataset):
         val_loader = DataLoader(val_dataset, batch_size=self.batch_size, shuffle=False)
