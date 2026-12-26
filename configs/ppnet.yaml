@@ -29,7 +29,7 @@ data_handler:
           cap_col: "FUND_CAP"
           factor_cols:
             - "CS_STD(?:5|10|20|30|60)$"
-            - "CS_TURN_(?:MA|STD)(?:5|10|20|30|60)$"
+            - "CS_TURN_(?:EMA|STD)(?:5|10|20|30|60)$"
             - "CS_TURN_RATE$"
             - "CS_RET_STD20$"
             - "CS_LOG_AMT20$"
@@ -42,7 +42,7 @@ data_handler:
           fields_group: "feature"
           include_cols:
             - "TS_RET_1D"
-            - "TS_GAP"
+            - "TS_OVERNIGHT_RET"
             - "TS_HF_OPEN_RET"
             - "TS_HF_TAIL_RET"
       - class: RobustZScoreNorm
@@ -52,11 +52,11 @@ data_handler:
           clip_outlier: true
           include_cols:
             - "TS_RET_1D$"
-            - "TS_GAP$"
+            - "TS_OVERNIGHT_RET$"
             - "TS_VWAP0$"
             - "TS_MFD_INFLOW_VOL_RATIO$"
             - "TS_MFD_LARGE_AMT_RATIO$"
-            - "TS_TURN_MA20_RATIO$"
+            - "TS_LOG_TURN_MA20_RATIO$"
             - "TS_HF_OPEN_RET$"
             - "TS_HF_TAIL_RET$"
             - "TS_HF_SIGNED_AMT_IMB$"

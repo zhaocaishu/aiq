@@ -350,7 +350,7 @@ class Alpha158(DataHandler):
             "CS_KSFT1",
             "CS_KSFT2",
             "CS_RET_1D",
-            "CS_GAP",
+            "CS_OVERNIGHT_RET",
             "CS_HIGH0",
             "CS_LOW0",
             "CS_VWAP0",
@@ -549,11 +549,11 @@ class Alpha158(DataHandler):
                 features.append(volume / (Mean(volume, d) + 1e-12))
                 feature_names.append("CS_VMA%d" % d)
 
-        if use("CS_VSTD"):
-            # The standard deviation for volume in past d days.
+        if use("CS_VOLUME_CV"):
+            # Coefficient of variation of daily trading volume.
             for d in windows:
                 features.append(Std(volume, d) / (Mean(volume, d) + 1e-12))
-                feature_names.append("CS_VSTD%d" % d)
+                feature_names.append("CS_VOLUME_CV%d" % d)
 
         if use("CS_WVMA"):
             # The volume weighted price change volatility
@@ -595,10 +595,10 @@ class Alpha158(DataHandler):
                 )
                 feature_names.append("CS_VSUMD%d" % d)
 
-        if use("CS_TURN_MA"):
+        if use("CS_TURN_EMA"):
             for d in windows:
                 features.append(EMA(turn, d))
-                feature_names.append("CS_TURN_MA%d" % d)
+                feature_names.append("CS_TURN_EMA%d" % d)
 
         if use("CS_TURN_STD"):
             for d in windows:
@@ -651,7 +651,7 @@ class Alpha158(DataHandler):
 
         for name in [
             "CS_RET_1D",
-            "CS_GAP",
+            "CS_OVERNIGHT_RET",
             "CS_VWAP0",
             "CS_MFD_INFLOW_VOL_RATIO",
             "CS_MFD_LARGE_AMT_RATIO",
@@ -663,10 +663,10 @@ class Alpha158(DataHandler):
         # Exclude suspensions without extending the 20-day lookback.
         valid_turn = turn.where(trading)
         turn_ma20 = valid_turn.shift(1).rolling(20, min_periods=15).mean()
-        turn_ma20_ratio = Log((valid_turn + 1e-12) / (turn_ma20 + 1e-12))
-        turn_ma20_ratio = turn_ma20_ratio.where(turn_ma20.gt(0))
-        feature_df["TS_TURN_MA20_RATIO"] = turn_ma20_ratio.astype("float32")
-        self.feature_names.append("TS_TURN_MA20_RATIO")
+        log_turn_ma20_ratio = Log((valid_turn + 1e-12) / (turn_ma20 + 1e-12))
+        log_turn_ma20_ratio = log_turn_ma20_ratio.where(turn_ma20.gt(0))
+        feature_df["TS_LOG_TURN_MA20_RATIO"] = log_turn_ma20_ratio.astype("float32")
+        self.feature_names.append("TS_LOG_TURN_MA20_RATIO")
 
         # Summarize raw moneyflow before cross-sectional preprocessing.
         mean_name = "CS_MFD_LARGE_AMT_RATIO_MA5"
@@ -1197,7 +1197,7 @@ class Alpha158(DataHandler):
         # EMA has an unbounded history, so the complete window is required.
         turnover = self._select_instrument_window(turnover, quote_bounds)
         for window in [5, 10, 20, 30, 60]:
-            name = f"CS_TURN_MA{window}"
+            name = f"CS_TURN_EMA{window}"
             if name in feature_df.columns:
                 values = turnover.groupby(level="Instrument").transform(
                     lambda group: EMA(group, window)
@@ -1396,7 +1396,7 @@ class MarketAlpha158(Alpha158):
             ]
         )
         feature_names.extend(
-            ["AMOUNT_REL_5D", "AMOUNT_REL_20D", "AMOUNT_STD_20D", "TURN_REL_20D"]
+            ["AMOUNT_REL_5D", "AMOUNT_REL_20D", "AMOUNT_CV_20D", "TURN_REL_20D"]
         )
 
         # Breadth & sentiment; counts normalized by constituent number
