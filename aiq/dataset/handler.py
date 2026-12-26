@@ -657,11 +657,11 @@ class Alpha158(DataHandler):
             "CS_MFD_LARGE_AMT_RATIO",
         ]:
             ts_name = "TS_" + name[3:]
-            feature_df[ts_name] = feature_df[name]
+            feature_df[ts_name] = feature_df[name].where(trading)
             self.feature_names.append(ts_name)
 
         # Exclude suspensions without extending the 20-day lookback.
-        valid_turn = turn.where(df["Is_suspend"].eq(0))
+        valid_turn = turn.where(trading)
         turn_ma20 = valid_turn.shift(1).rolling(20, min_periods=15).mean()
         turn_ma20_ratio = Log((valid_turn + 1e-12) / (turn_ma20 + 1e-12))
         turn_ma20_ratio = turn_ma20_ratio.where(turn_ma20.gt(0))
