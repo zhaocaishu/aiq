@@ -109,9 +109,6 @@ def test_cs_dataset_matches_ppnet_samples_features_and_labels(tmp_path):
     # S12 joins before it has two observations; S13 enters with pre-segment history.
     expected_keys = [key for key in members if key != (days[1], "S12")]
     assert set(tree.data.index) == set(expected_keys)
-    pd.testing.assert_series_equal(
-        tree.data["RET_5D"], data.loc[tree.data.index, "RET_5D"]
-    )
     assert tree.data.loc[(days[1], "S11"), "CS_PRICE"] == 3.0
     assert tree.data.loc[(days[1], "S10"), "CS_VOLUME"] == 0.0
 
@@ -127,7 +124,17 @@ def test_cs_dataset_matches_ppnet_samples_features_and_labels(tmp_path):
     np.testing.assert_allclose(
         tree.data[tree.feature_names], expected[tree.feature_names], atol=1e-6
     )
+    pd.testing.assert_series_equal(
+        expected["RET_5D"], data.loc[tree.data.index, "RET_5D"]
+    )
+
     supervised = expected.dropna(subset=["RET_5D"])
+    returns = supervised[["RET_5D"]]
+    daily = returns.groupby(level="Date")
+    expected_y = (returns - daily.transform("mean")) / (
+        daily.transform("std", ddof=0) + 1e-8
+    )
     x, y = tree.get_training_data()
     np.testing.assert_allclose(x, supervised[tree.feature_names], atol=1e-6)
-    np.testing.assert_allclose(y, supervised[["RET_5D"]], atol=1e-6)
+    np.testing.assert_allclose(y, expected_y, atol=1e-6)
+    pd.testing.assert_series_equal(tree.data["RET_5D"], expected["RET_5D"])

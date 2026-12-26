@@ -73,15 +73,16 @@ def predict_ensemble(tmp_path):
 def test_ensemble_aligns_keys_and_preserves_raw_labels(
     predictions, tmp_path, monkeypatch
 ):
-    original = predictions.copy(deep=True)
     second = predictions.iloc[::-1].copy()
-    second["PRED_RET_5D"] += 2
+    predictions["PRED_RET_5D"] = 2.0
+    original = predictions.copy(deep=True)
     mock_predictions(monkeypatch, {"first": predictions, "second": second})
 
     result = predict_ensemble(tmp_path)
 
     expected = predictions.copy()
-    expected["PRED_RET_5D"] += 1
+    # The constant model contributes zero. The second scores b, a, c as 1, 0, -1.
+    expected["PRED_RET_5D"] = [0.5, 0.0, -0.5]
     pd.testing.assert_frame_equal(result, expected, check_exact=True)
     pd.testing.assert_frame_equal(predictions, original, check_exact=True)
 

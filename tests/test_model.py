@@ -7,7 +7,7 @@ import yaml
 
 from aiq.dataset.dataset import TSDataset
 from aiq.layers import PPNet
-from aiq.losses import HybridLoss, MarginRankingLoss
+from aiq.losses import HybridLoss, PRLoss
 
 
 def test_ppnet_forward_and_backward():
@@ -32,30 +32,34 @@ def test_ppnet_forward_and_backward():
         )
         scores = model(ts, cs, market, basis, industry_ids)
 
+    cs_query = model.temporal_attn.cs_query_proj.weight
+    assert torch.count_nonzero(cs_query) == 0
     assert scores.shape == (n, params["num_labels"])
     assert torch.isfinite(scores).all()
     loss = HybridLoss()(scores, torch.linspace(-1, 1, n).unsqueeze(1))
     assert torch.isfinite(loss)
     loss.backward()
-    for x in (
-        ts,
-        cs,
-        model.industry_prediction_head.weight,
-        model.style_prediction_head.weight,
-        model.prediction_heads[0].weight,
-    ):
+    tensors = [ts, cs, cs_query, model.prediction_heads[0].weight]
+    if model.use_factor_decomposition:
+        tensors.extend(
+            [model.industry_prediction_head.weight, model.style_prediction_head.weight]
+        )
+    for x in tensors:
         assert x.grad is not None and torch.isfinite(x.grad).all()
         assert x.grad.abs().sum() > 0
 
 
-def test_hybrid_loss_uses_winsorized_ic_and_raw_return_ranks():
+def test_hybrid_loss_uses_blom_ic_and_raw_return_ranks():
     scores = torch.linspace(-1, 1, 101, dtype=torch.float64)
     returns = scores**3
     returns[0], returns[-1] = -100, 100
-    # Rank the worst return first so clipping it would change the MR penalty.
+    # Rank the worst return first so clipping it would change the pairwise penalty.
     scores[0] = 2
-    # With 101 sorted observations, the 1st and 99th percentiles are exact.
-    clipped = returns.clamp(returns[1], returns[-2])
-    ic = torch.corrcoef(torch.stack([scores, clipped]))[0, 1]
-    mr = MarginRankingLoss(top_k=30)(scores, returns)
-    torch.testing.assert_close(HybridLoss()(scores, returns), 1 - ic + 0.3 * mr)
+    ranks = torch.arange(1, len(returns) + 1, dtype=returns.dtype)
+    # The three tied returns share the midpoint of ranks 50 to 52.
+    returns[49:52] = 0
+    ranks[49:52] = 51
+    targets = torch.special.ndtri((ranks - 0.375) / (len(returns) + 0.25))
+    ic = torch.corrcoef(torch.stack([scores, targets]))[0, 1]
+    pr = PRLoss(top_k=30)(scores, returns)
+    torch.testing.assert_close(HybridLoss()(scores, returns), 1 - ic + 0.3 * pr)
