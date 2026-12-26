@@ -224,7 +224,7 @@ class PPNetModel(BaseModel):
             if not valid_mask.any():
                 continue
 
-            if not isinstance(self.criterion, HybridLoss):
+            if not isinstance(self.criterion, (HybridLoss, TopKLoss)):
                 preds_i, labels_i = preds_i[valid_mask], labels_i[valid_mask]
             if isinstance(self.criterion, nn.MSELoss):
                 labels_i = (labels_i - labels_i.mean()) / (

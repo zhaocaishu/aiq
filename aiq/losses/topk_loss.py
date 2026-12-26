@@ -1,52 +1,67 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
 class TopKLoss(nn.Module):
-    def __init__(self, top_k=30, tau=1.0):
+    """Negative soft TopK portfolio return relative to the daily stock pool."""
+
+    def __init__(self, top_k: int = 30, tau: float = 0.1):
         super(TopKLoss, self).__init__()
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
+            raise ValueError("top_k must be a positive integer")
+        if not math.isfinite(tau) or tau <= 0:
+            raise ValueError("tau must be finite and greater than zero")
         self.top_k = top_k
         self.tau = tau
 
-    def _dftopk(self, x, k, tau):
-        x_k, _ = torch.kthvalue(x=-x, k=k, dim=1)
-        x_k_plus_1, _ = torch.kthvalue(x=-x, k=k + 1, dim=1)
-        threshold = ((x_k + x_k_plus_1) / 2.0).unsqueeze(1)
-        logits = x + threshold
-        logits = logits / tau
-        return logits
+    def _threshold(self, scores: torch.Tensor) -> torch.Tensor:
+        """Solve sum(sigmoid((scores - threshold) / tau)) = top_k."""
+        with torch.no_grad():
+            offset = self.tau * math.log((scores.numel() - self.top_k) / self.top_k)
+            lower = scores.min() + offset
+            upper = scores.max() + offset
+            for _ in range(56 if scores.dtype == torch.float64 else 32):
+                threshold = (lower + upper) / 2
+                probs = torch.sigmoid((scores - threshold) / self.tau)
+                mass = probs.sum()
+                lower = torch.where(mass >= self.top_k, threshold, lower)
+                upper = torch.where(mass <= self.top_k, threshold, upper)
 
-    def _topk_label(self, scores, k):
-        """
-        scores: shape [B, N]
-        k: int
-        return: mask of top-k scores, shape [B, N]
-        """
-        topk_indices = torch.topk(scores, k=k, dim=1).indices
-        mask = torch.zeros_like(scores, dtype=torch.float32)
-        mask.scatter_(dim=1, index=topk_indices, value=1)
-        return mask
+            # Implicit derivative of the fixed-mass constraint with respect to scores.
+            slope = probs * (1 - probs)
+            derivative = slope / slope.sum().clamp_min(torch.finfo(scores.dtype).tiny)
 
-    def forward(self, preds, targets):
-        """
-        Args:
-            preds (torch.Tensor): Predicted scores, shape (N, 1)
-            targets (torch.Tensor): Ground truth values, shape (N, 1)
-        Returns:
-            torch.Tensor: A scalar tensor representing the margin ranking loss
-        """
-        preds = preds.transpose(0, 1)
-        targets = targets.transpose(0, 1)
-        N = preds.size(1)
+        return threshold + (derivative * (scores - scores.detach())).sum()
 
-        logits = self._dftopk(preds, self.top_k, self.tau)
-        labels = self._topk_label(targets.float(), self.top_k)
+    def forward(self, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Compute the loss for one daily cross-section using raw returns."""
+        preds = preds.reshape(-1)
+        targets = targets.reshape(-1)
+        if preds.numel() != targets.numel():
+            raise ValueError("preds and targets must contain the same number of values")
 
-        pos_weight = torch.sqrt(
-            torch.tensor([(N - self.top_k) / self.top_k], device=preds.device)
+        dtype = (
+            torch.float64
+            if preds.dtype == torch.float64 or targets.dtype == torch.float64
+            else torch.float32
         )
-        loss = F.binary_cross_entropy_with_logits(
-            logits, labels, pos_weight=pos_weight, reduction="mean"
-        )
-        return loss
+        preds = preds.to(dtype=dtype)
+        targets = targets.to(dtype=dtype)
+        if not torch.isfinite(preds).all():
+            raise FloatingPointError("Non-finite model predictions detected")
+
+        valid = torch.isfinite(targets)
+        returns = targets[valid]
+        if preds.numel() <= self.top_k or returns.numel() < 2:
+            return preds.sum() * 0.0
+
+        centered = preds - preds.mean()
+        scores = centered / centered.square().mean().clamp_min(1e-8).sqrt()
+        logits = (scores - self._threshold(scores)) / self.tau
+
+        # Select on the full pool, then normalize observed sigmoid weights in log space.
+        weights = F.logsigmoid(logits[valid]).softmax(dim=0)
+        return -(weights * (returns - returns.mean())).sum()

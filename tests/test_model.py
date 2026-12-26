@@ -7,7 +7,7 @@ import yaml
 
 from aiq.dataset.dataset import TSDataset
 from aiq.layers import PPNet
-from aiq.losses import HybridLoss, PRLoss
+from aiq.losses import HybridLoss, TopKLoss
 
 
 def test_ppnet_forward_and_backward():
@@ -49,11 +49,11 @@ def test_ppnet_forward_and_backward():
         assert x.grad.abs().sum() > 0
 
 
-def test_hybrid_loss_uses_blom_ic_and_raw_return_ranks():
+def test_hybrid_loss_uses_blom_ic_and_topk_returns():
     scores = torch.linspace(-1, 1, 101, dtype=torch.float64)
     returns = scores**3
     returns[0], returns[-1] = -100, 100
-    # Rank the worst return first so clipping it would change the pairwise penalty.
+    # Rank the worst return first so clipping it would change the portfolio return.
     scores[0] = 2
     ranks = torch.arange(1, len(returns) + 1, dtype=returns.dtype)
     # The three tied returns share the midpoint of ranks 50 to 52.
@@ -61,5 +61,5 @@ def test_hybrid_loss_uses_blom_ic_and_raw_return_ranks():
     ranks[49:52] = 51
     targets = torch.special.ndtri((ranks - 0.375) / (len(returns) + 0.25))
     ic = torch.corrcoef(torch.stack([scores, targets]))[0, 1]
-    pr = PRLoss(top_k=30)(scores, returns)
-    torch.testing.assert_close(HybridLoss()(scores, returns), 1 - ic + 0.3 * pr)
+    topk = TopKLoss(top_k=30)(scores, returns)
+    torch.testing.assert_close(HybridLoss()(scores, returns), 1 - ic + 0.3 * topk)
