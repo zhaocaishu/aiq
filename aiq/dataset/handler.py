@@ -131,7 +131,11 @@ class Alpha158(DataHandler):
         "CS_HF_TAIL_AMT_RATIO",
     ]
     HF_MA_WINDOW = 5
-    HF_MA_FEATURES = ["CS_HF_TAIL_RET", "CS_HF_SIGNED_AMT_IMB"]
+    HF_MA_FEATURES = [
+        "CS_HF_TAIL_RET",
+        "CS_HF_SIGNED_AMT_IMB",
+        "CS_HF_RV_IMB",
+    ]
 
     def __init__(
         self,
@@ -990,7 +994,9 @@ class Alpha158(DataHandler):
             invalid = trading & (~np.isfinite(vwap) | vwap.le(0))
             if invalid.any():
                 date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
-                raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
+                raise ValueError(
+                    f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP"
+                )
             price = vwap * adj_factor
         else:
             raise ValueError("label_price must be one of {'close', 'vwap'}")

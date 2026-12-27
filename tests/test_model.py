@@ -32,14 +32,14 @@ def test_ppnet_forward_and_backward():
         )
         scores = model(ts, cs, market, basis, industry_ids)
 
-    cs_query = model.temporal_attn.cs_query_proj.weight
-    assert torch.count_nonzero(cs_query) == 0
+    regime_query = model.temporal_attn.regime_query_proj.weight
+    assert torch.count_nonzero(regime_query) == 0
     assert scores.shape == (n, params["num_labels"])
     assert torch.isfinite(scores).all()
     loss = HybridLoss()(scores, torch.linspace(-1, 1, n).unsqueeze(1))
     assert torch.isfinite(loss)
     loss.backward()
-    tensors = [ts, cs, cs_query, model.prediction_heads[0].weight]
+    tensors = [ts, cs, regime_query, model.prediction_heads[0].weight]
     if model.use_factor_decomposition:
         tensors.extend(
             [model.industry_prediction_head.weight, model.style_prediction_head.weight]

@@ -7,42 +7,33 @@ from .embed import DataEmbedding
 
 
 class TemporalAttention(nn.Module):
-    """由市场状态和个股截面特征共同调节的时间注意力。
+    """由市场状态调节的时间注意力。
 
     Args:
         d_model: 时序特征维度 D。
         d_regime: regime embedding 维度。
-        d_cs: 个股截面特征维度。
 
     Inputs:
         z: 历史时序特征，形状 [N, T, D]。
         regime_current: 最后一天的 regime embedding，形状 [N, d_regime]。
-        cs_features: 当日个股截面特征，形状 [N, d_cs]。
 
     Returns:
         聚合后的时序特征，形状 [N, D]。
     """
 
-    def __init__(self, d_model, d_regime, d_cs):
+    def __init__(self, d_model, d_regime):
         super().__init__()
         self.q_trans = nn.Linear(d_model, d_model, bias=False)
         self.k_trans = nn.Linear(d_model, d_model, bias=False)
         self.scale = math.sqrt(d_model)
 
-        # 两个条件投影均从零开始，初始查询只依赖时序状态。
+        # 市场状态投影从零开始，初始查询只依赖时序状态。
         self.regime_query_proj = nn.Linear(d_regime, d_model, bias=False)
         nn.init.zeros_(self.regime_query_proj.weight)
 
-        # 保持相同随机种子下后续网络层的初始化不变。
-        with torch.random.fork_rng(devices=[]):
-            self.cs_query_proj = nn.Linear(d_cs, d_model, bias=False)
-        nn.init.zeros_(self.cs_query_proj.weight)
-
-    def forward(self, z, regime_current, cs_features):
-        query = (
-            self.q_trans(z[:, -1, :])
-            + self.regime_query_proj(regime_current)
-            + self.cs_query_proj(cs_features)
+    def forward(self, z, regime_current):
+        query = self.q_trans(z[:, -1, :]) + self.regime_query_proj(
+            regime_current
         )  # [N, D]
         keys = self.k_trans(z)  # [N, T, D]
 
@@ -368,7 +359,6 @@ class PPNet(nn.Module):
         self.temporal_attn = TemporalAttention(
             d_model=self.d_temporal_hidden,
             d_regime=d_regime,
-            d_cs=d_cs_feat,
         )
 
         # Fusion Encoder (Temporal + Cross-Sectional Feature Integration)
@@ -430,7 +420,7 @@ class PPNet(nn.Module):
         stock_temporal_embeds = self.data_embedding(stock_ts_features)
         stock_temporal_states = self.temporal_layers(stock_temporal_embeds)
         stock_temporal_features = self.temporal_attn(
-            stock_temporal_states, regime_current, stock_cs_features
+            stock_temporal_states, regime_current
         )
 
         # Feature Fusion
