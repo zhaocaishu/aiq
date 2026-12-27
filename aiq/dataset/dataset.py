@@ -222,7 +222,7 @@ class TSDataset(Dataset):
         # Extract features and labels as NumPy arrays for faster access
         self._features = self.data[self.feature_names].to_numpy(copy=False)
         self._risk_factors = self.data.reindex(
-            columns=["FUND_CAP", "VOL20", "TURN20", "BETA60"]
+            columns=["FUND_CAP", "BETA60", "RESVOL60", "LTURN20", "REV5", "MOM60"]
         ).to_numpy(dtype=np.float64)
         self._labels = (
             self.data[self.label_names].to_numpy(copy=False)
@@ -337,9 +337,10 @@ class TSDataset(Dataset):
         stock_industry_ids = np.where(
             np.isfinite(stock_industry_ids), stock_industry_ids, -1
         ).astype(np.int64)
-        stock_factor_basis = self._build_factor_basis(
-            stock_industry_ids[:, 0], self._risk_factors[sample_indices]
-        )
+        industry = stock_industry_ids[:, 0]
+        style = self._risk_factors[sample_indices]
+        stock_factor_basis = self._build_factor_basis(industry, style)
+        stock_risk_mask = (industry >= 0) & np.isfinite(style).all(axis=1)
         market_state_features = features[:, :, self.market_feature_indices]
 
         # Data Normalization Pipeline
@@ -364,6 +365,7 @@ class TSDataset(Dataset):
 
         if self._labels is not None:
             data_dict["labels"] = self._labels[sample_indices]
+            data_dict["stock_risk_mask"] = stock_risk_mask
 
         return data_dict
 

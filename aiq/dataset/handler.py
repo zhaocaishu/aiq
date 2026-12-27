@@ -1492,6 +1492,7 @@ class MarketAlpha158(Alpha158):
         close = close.where(np.isfinite(close) & close.gt(0))
         market_returns = close.pct_change(fill_method=None)
         market_var = market_returns.rolling(60, min_periods=60).var()
+        market_var = market_var.where(market_var.gt(1e-12))
 
         # Keep suspended sessions as gaps in the rolling windows.
         daily = raw_data["daily"]
@@ -1506,14 +1507,15 @@ class MarketAlpha158(Alpha158):
             )
             returns = price.pct_change(fill_method=None)
             turnover = stock["Turnover_rate_f"]
+            turn20 = turnover.where(turnover.ge(0)).rolling(20, min_periods=20).mean()
+            rolling_returns = returns.rolling(60, min_periods=60)
             risk = pd.DataFrame(index=dates)
-            risk["VOL20"] = returns.rolling(20, min_periods=20).std()
-            risk["TURN20"] = (
-                turnover.where(turnover.ge(0)).rolling(20, min_periods=20).mean()
-            )
-            risk["BETA60"] = returns.rolling(60, min_periods=60).cov(
-                market_returns
-            ) / market_var.where(market_var.gt(1e-12))
+            risk["BETA60"] = rolling_returns.cov(market_returns) / market_var
+            residual_var = rolling_returns.var() - risk["BETA60"].pow(2) * market_var
+            risk["RESVOL60"] = np.sqrt(residual_var.clip(lower=0))
+            risk["LTURN20"] = np.log(turn20.where(turn20.gt(0)))
+            risk["REV5"] = 1 - price / price.shift(5)
+            risk["MOM60"] = price.shift(5) / price.shift(60) - 1
             risk["Instrument"] = instrument
             frames.append(risk)
         return (
@@ -1599,8 +1601,9 @@ class MarketAlpha158(Alpha158):
         risk = raw_data["risk"].reindex(market_feature_label_df.index)
         dates = risk.index.get_level_values("Date")
         calendar = self._get_calendar_index().strftime("%Y-%m-%d")
-        for name, warmup in (("VOL20", 20), ("TURN20", 19), ("BETA60", 60)):
-            risk.loc[dates.isin(calendar[:warmup]), name] = np.nan
+        risk.loc[dates.isin(calendar[:5]), "REV5"] = np.nan
+        risk.loc[dates.isin(calendar[:19]), "LTURN20"] = np.nan
+        risk.loc[dates.isin(calendar[:60]), ["BETA60", "RESVOL60", "MOM60"]] = np.nan
         return pd.concat([market_feature_label_df, risk], axis=1)
 
     def load(self, filepath: str):

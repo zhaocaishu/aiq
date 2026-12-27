@@ -64,6 +64,10 @@ class ICLoss(nn.Module):
             limits = torch.quantile(targets, targets.new_tensor([0.01, 0.99]))
             targets = targets.clamp(min=limits[0], max=limits[1])
 
+        return self.pearson_loss(preds, targets)
+
+    def pearson_loss(self, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Compute one minus Pearson IC without transforming the targets."""
         centered_preds = preds - preds.mean()
         centered_targets = targets - targets.mean()
         pred_var = centered_preds.square().mean()
