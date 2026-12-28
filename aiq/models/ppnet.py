@@ -212,13 +212,7 @@ class PPNetModel(BaseModel):
                 adamw_params.append(p)
         return muon_params, adamw_params
 
-    def compute_loss(
-        self,
-        outputs: torch.Tensor,
-        labels: torch.Tensor,
-        factor_basis=None,
-        risk_mask=None,
-    ):
+    def compute_loss(self, outputs: torch.Tensor, labels: torch.Tensor):
         """Compute weighted loss, or return None if all label columns are missing."""
         total_loss = None
         total_weight = 0.0
@@ -236,10 +230,7 @@ class PPNetModel(BaseModel):
                 labels_i = (labels_i - labels_i.mean()) / (
                     labels_i.std(unbiased=False) + 1e-8
                 )
-            if isinstance(self.criterion, HybridLoss):
-                loss_i = self.criterion(preds_i, labels_i, factor_basis, risk_mask)
-            else:
-                loss_i = self.criterion(preds_i, labels_i)
+            loss_i = self.criterion(preds_i, labels_i)
             weighted_loss = self.label_weights[label_idx] * loss_i
             total_loss = (
                 weighted_loss if total_loss is None else total_loss + weighted_loss
@@ -322,7 +313,6 @@ class PPNetModel(BaseModel):
             for step, batch_dict in enumerate(train_loader, start=1):
                 remaining_batches -= 1
                 batch_factor_basis = self.to_device(batch_dict["stock_factor_basis"])
-                batch_risk_mask = self.to_device(batch_dict["stock_risk_mask"])
                 batch_industry_ids = self.to_device(batch_dict["stock_industry_ids"])
                 batch_ts_features = self.to_device(batch_dict["stock_ts_features"])
                 batch_cs_features = self.to_device(batch_dict["stock_cs_features"])
@@ -361,9 +351,7 @@ class PPNetModel(BaseModel):
                     batch_fund_features,
                 )
 
-                loss = self.compute_loss(
-                    outputs, batch_labels, batch_factor_basis, batch_risk_mask
-                )
+                loss = self.compute_loss(outputs, batch_labels)
                 if loss is None:
                     continue
 
@@ -460,7 +448,6 @@ class PPNetModel(BaseModel):
 
             for i, batch_dict in enumerate(val_loader):
                 batch_factor_basis = self.to_device(batch_dict["stock_factor_basis"])
-                batch_risk_mask = self.to_device(batch_dict["stock_risk_mask"])
                 batch_industry_ids = self.to_device(batch_dict["stock_industry_ids"])
                 batch_ts_features = self.to_device(batch_dict["stock_ts_features"])
                 batch_cs_features = self.to_device(batch_dict["stock_cs_features"])
@@ -480,12 +467,7 @@ class PPNetModel(BaseModel):
                         batch_fund_features,
                     )
 
-                    loss = self.compute_loss(
-                        outputs,
-                        batch_labels[:, :1],
-                        batch_factor_basis,
-                        batch_risk_mask,
-                    )
+                    loss = self.compute_loss(outputs, batch_labels[:, :1])
 
                 if loss is not None:
                     total_losses.append(loss.item())
