@@ -8,7 +8,7 @@ import torch.nn.functional as F
 class TopKLoss(nn.Module):
     """Negative soft TopK portfolio return relative to the daily stock pool."""
 
-    def __init__(self, top_k: int = 30, tau: float = 0.1):
+    def __init__(self, top_k: int = 30, tau: float = 0.05):
         super(TopKLoss, self).__init__()
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise ValueError("top_k must be a positive integer")
