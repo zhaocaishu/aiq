@@ -54,14 +54,16 @@ class TopKLoss(nn.Module):
             raise FloatingPointError("Non-finite model predictions detected")
 
         valid = torch.isfinite(targets)
+        preds = preds[valid]
         returns = targets[valid]
-        if preds.numel() <= self.top_k or returns.numel() < 2:
+
+        if preds.numel() <= self.top_k:
             return preds.sum() * 0.0
 
         centered = preds - preds.mean()
         scores = centered / centered.square().mean().clamp_min(1e-8).sqrt()
         logits = (scores - self._threshold(scores)) / self.tau
 
-        # Select on the full pool, then normalize observed sigmoid weights in log space.
-        weights = F.logsigmoid(logits[valid]).softmax(dim=0)
+        # Compute normalized soft TopK weights over the valid stock pool.
+        weights = F.logsigmoid(logits).softmax(dim=0)
         return -(weights * (returns - returns.mean())).sum()
