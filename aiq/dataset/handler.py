@@ -289,7 +289,9 @@ class Alpha158(DataHandler):
         volume = pd.to_numeric(df["Volume"], errors="coerce").astype(float) * 100
         amount = pd.to_numeric(df["AMount"], errors="coerce").astype(float) * 1000
         trading = df["Is_suspend"].eq(0)
-        vwap = amount / volume.where(trading & volume.gt(0))
+        volume = volume.where(trading & volume.gt(0))
+        amount = amount.where(trading)
+        vwap = amount / volume
         invalid = trading & (~np.isfinite(vwap) | vwap.le(0))
         if invalid.any():
             date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
@@ -305,7 +307,7 @@ class Alpha158(DataHandler):
         vwap = vwap * adj_factor
 
         # Turnover rate
-        turn = df["Turnover_rate_f"]
+        turn = df["Turnover_rate_f"].where(trading)
 
         # Moneyflow
         mfd_inflow_vol_ratio = df["Mfd_inflow_vol_ratio"]
@@ -665,9 +667,8 @@ class Alpha158(DataHandler):
             self.feature_names.append(ts_name)
 
         # Exclude suspensions without extending the 20-day lookback.
-        valid_turn = turn.where(trading)
-        turn_ma20 = valid_turn.shift(1).rolling(20, min_periods=15).mean()
-        log_turn_ma20_ratio = Log((valid_turn + 1e-12) / (turn_ma20 + 1e-12))
+        turn_ma20 = turn.shift(1).rolling(20, min_periods=15).mean()
+        log_turn_ma20_ratio = Log((turn + 1e-12) / (turn_ma20 + 1e-12))
         log_turn_ma20_ratio = log_turn_ma20_ratio.where(turn_ma20.gt(0))
         feature_df["TS_LOG_TURN_MA20_RATIO"] = log_turn_ma20_ratio.astype("float32")
         self.feature_names.append("TS_LOG_TURN_MA20_RATIO")
@@ -1079,7 +1080,7 @@ class Alpha158(DataHandler):
         quote_index = pd.MultiIndex.from_frame(quotes.dropna()).unique()
 
         daily = df.set_index(["Date", "Instrument"]).sort_index()
-        turnover = daily["Turnover_rate_f"]
+        turnover = daily["Turnover_rate_f"].where(daily["Is_suspend"].eq(0))
 
         # Extract feature and label from data
         feature_df = df.groupby("Instrument", group_keys=False).apply(
