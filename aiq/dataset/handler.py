@@ -124,11 +124,13 @@ class Alpha158(DataHandler):
     HF_WINDOW_BARS = 6
     HF_SHOCK_LOOKBACK = 20
 
+    HF_SHOCK_FEATURES = ["CS_HF_UP_SHOCK_EXCESS_RET", "CS_HF_DOWN_SHOCK_EXCESS_RET"]
     HF_TS_FEATURES = [
         "CS_HF_OPEN_RET",
         "CS_HF_TAIL_RET",
         "CS_HF_SIGNED_AMT_IMB",
         "CS_HF_TAIL_AMT_RATIO",
+        *HF_SHOCK_FEATURES,
     ]
     HF_MA_WINDOW = 5
     HF_MA_FEATURES = [
@@ -880,10 +882,14 @@ class Alpha158(DataHandler):
             # Keep both directions until the same-slot peer returns are known.
             dates = complete.index[complete]
             minutes = close.columns.intersection(close.columns - horizon)
+            # Use the same shock bars for the 30-minute and closing responses.
+            closing_price = close.get(self.HF_AFTERNOON[1], np.nan)
+            ret_to_close = close.rdiv(closing_price, axis=0) - 1
             hf_shock_data[instrument] = pd.concat(
                 {
                     "ret": ret_5m.loc[dates, minutes],
                     "response": ret_30m.loc[dates, minutes],
+                    "to_close": ret_to_close.loc[dates, minutes],
                     "weight": excess_amount.loc[dates, minutes],
                 },
                 axis=1,
@@ -897,7 +903,7 @@ class Alpha158(DataHandler):
     def _industry_shock_returns(
         self, feature_df: pd.DataFrame, hf_shock_data: dict
     ) -> pd.DataFrame:
-        """Measure 30-minute industry-relative returns after high-volume bars."""
+        """Measure industry-relative returns 30 minutes after a shock and at close."""
         reference_mask = feature_df["Is_suspend"].eq(0) & feature_df["Is_st"].eq(0)
         if self.instruments_d is not None:
             keys = pd.MultiIndex.from_frame(feature_df[["Instrument", "Date"]])
@@ -910,13 +916,14 @@ class Alpha158(DataHandler):
         bars = pd.concat(hf_shock_data, names=["Instrument", "Date"])
         hf_shock_data.clear()
         industry = industry.reindex(bars.index).dropna()
-        names = ["CS_HF_UP_SHOCK_EXCESS_RET", "CS_HF_DOWN_SHOCK_EXCESS_RET"]
-        result = pd.DataFrame(index=industry.index, columns=names, dtype="float32")
+        names = self.HF_SHOCK_FEATURES
+        columns = names + [f"{name}_TO_CLOSE" for name in names]
+        result = pd.DataFrame(index=industry.index, columns=columns, dtype="float32")
 
         # Work one date at a time. Both windows use all other valid industry peers.
         for _, peers in industry.groupby(level="Date", sort=False):
             day = bars.loc[peers.index]
-            returns = day[["ret", "response"]].astype("float64")
+            returns = day[["ret", "response", "to_close"]].astype("float64")
             groups = returns.groupby(peers)
             count = groups.transform("size") - 1
             peer_sum = groups.transform("sum") - returns
@@ -924,10 +931,10 @@ class Alpha158(DataHandler):
 
             for name, sign in zip(names, [1, -1]):
                 weights = day["weight"].where(sign * excess["ret"] > 0)
-                response = (weights * excess["response"]).sum(axis=1)
-                total = weights.sum(axis=1)
-                factor = response / total.where(total > 0)
-                result.loc[peers.index, name] = factor.astype("float32")
+                total = weights.sum(axis=1).replace(0, np.nan)
+                for key, col in (("response", name), ("to_close", f"{name}_TO_CLOSE")):
+                    response = (weights * excess[key]).sum(axis=1)
+                    result.loc[peers.index, col] = (response / total).astype("float32")
         return result
 
     def _merge_hf_features(self, feature_df: pd.DataFrame) -> pd.DataFrame:
