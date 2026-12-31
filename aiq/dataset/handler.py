@@ -904,15 +904,17 @@ class Alpha158(DataHandler):
         self, feature_df: pd.DataFrame, hf_shock_data: dict
     ) -> pd.DataFrame:
         """Measure industry-relative returns 30 minutes after a shock and at close."""
-        reference_mask = feature_df["Is_suspend"].eq(0) & feature_df["Is_st"].eq(0)
-        if self.instruments_d is not None:
-            keys = pd.MultiIndex.from_frame(feature_df[["Instrument", "Date"]])
-            reference_mask &= keys.isin(self.instruments_d)
+        valid_mask = feature_df["Is_suspend"].eq(0) & feature_df["Is_st"].eq(0)
         peers = feature_df.loc[
-            reference_mask, ["Instrument", "Date", "IND_CLS_L1"]
+            valid_mask, ["Instrument", "Date", "IND_CLS_L1"]
         ].dropna()
+        # Keep pre-entry history, but only daily constituents define the benchmark.
+        peers["in_universe"] = True
+        if self.instruments_d is not None:
+            keys = pd.MultiIndex.from_frame(peers[["Instrument", "Date"]])
+            peers["in_universe"] = keys.isin(self.instruments_d)
         peers["Date"] = pd.to_datetime(peers["Date"])
-        industry = peers.set_index(["Instrument", "Date"])["IND_CLS_L1"]
+        industry = peers.set_index(["Instrument", "Date"])
         bars = pd.concat(hf_shock_data, names=["Instrument", "Date"])
         hf_shock_data.clear()
         industry = industry.reindex(bars.index).dropna()
@@ -924,10 +926,11 @@ class Alpha158(DataHandler):
         for _, peers in industry.groupby(level="Date", sort=False):
             day = bars.loc[peers.index]
             returns = day[["ret", "response", "to_close"]].astype("float64")
-            groups = returns.groupby(peers)
-            count = groups.transform("size") - 1
-            peer_sum = groups.transform("sum") - returns
-            excess = returns - peer_sum.div(count.where(count >= 2), axis=0)
+            reference = returns.where(peers["in_universe"], axis=0)
+            groups = reference.groupby(peers["IND_CLS_L1"])
+            count = groups.transform("count") - reference.notna().astype(int)
+            peer_sum = groups.transform("sum") - reference.fillna(0)
+            excess = returns - peer_sum / count.where(count >= 2)
 
             for name, sign in zip(names, [1, -1]):
                 weights = day["weight"].where(sign * excess["ret"] > 0)
