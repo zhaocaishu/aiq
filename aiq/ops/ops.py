@@ -380,9 +380,14 @@ class Corr(PairRolling):
         super(Corr, self).__init__("corr")
 
     def __call__(self, series_left, series_right, N):
+        series_left, series_right = series_left.align(series_right)
+        valid = np.isfinite(series_left) & np.isfinite(series_right)
+        series_left = series_left.where(valid)
+        series_right = series_right.where(valid)
         res: pd.Series = super(Corr, self).__call__(series_left, series_right, N)
         res.loc[
-            np.isclose(series_left.rolling(N, min_periods=1).std(), 0, atol=2e-05)
+            ~np.isfinite(res)
+            | np.isclose(series_left.rolling(N, min_periods=1).std(), 0, atol=2e-05)
             | np.isclose(series_right.rolling(N, min_periods=1).std(), 0, atol=2e-05)
         ] = np.nan
         return res
