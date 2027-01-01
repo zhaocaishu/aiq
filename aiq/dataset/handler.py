@@ -1,34 +1,34 @@
-from typing import List, Optional, Union
 import pickle
+from typing import List, Optional, Sequence, Tuple, Union
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 from aiq.ops import (
+    EMA,
+    Abs,
+    Corr,
     Greater,
+    IdxMax,
+    IdxMin,
     Less,
-    Ref,
-    Mean,
-    Std,
-    Rsquare,
-    Resi,
-    Slope,
+    Log,
     Max,
+    Mean,
     Min,
     Quantile,
     Rank,
-    IdxMax,
-    IdxMin,
-    Corr,
-    Log,
+    Ref,
+    Resi,
+    Rsquare,
+    Slope,
+    Std,
     Sum,
-    Abs,
-    EMA,
 )
 from aiq.utils.module import init_instance_by_config
 
 from .loader import DataLoader
-from .processor import Processor, CSDemean, CSWinsorize, CSNeutralize
+from .processor import CSDemean, CSNeutralize, CSWinsorize, Processor
 
 
 class DataHandler:
@@ -41,8 +41,8 @@ class DataHandler:
         fit_start_time: str = "",
         fit_end_time: str = "",
         label_price: str = "close",
-        processors: List[Processor] = [],
-    ):
+        processors: Sequence[dict] = (),
+    ) -> None:
         self.data_dir = data_dir
         self.instruments_d = None
         if isinstance(instruments, str):
@@ -70,12 +70,12 @@ class DataHandler:
     def setup_data(self, mode: str = "train") -> pd.DataFrame:
         raise NotImplementedError
 
-    def load(self, filepath: str):
+    def load(self, filepath: str) -> None:
         with open(filepath, "rb") as f:
             loaded_components = pickle.load(f)
             self.processors = loaded_components["processors"]
 
-    def save(self, filepath: str):
+    def save(self, filepath: str) -> None:
         components_to_save = {"processors": self.processors}
         with open(filepath, "wb") as f:
             pickle.dump(components_to_save, f)
@@ -149,8 +149,8 @@ class Alpha158(DataHandler):
         fit_end_time: str = "",
         label_price: str = "close",
         use_hf_features: bool = False,
-        processors: List[Processor] = [],
-    ):
+        processors: Sequence[dict] = (),
+    ) -> None:
         super().__init__(
             data_dir,
             instruments,
@@ -274,7 +274,7 @@ class Alpha158(DataHandler):
         )
 
     @staticmethod
-    def _get_trading_data(df: pd.DataFrame):
+    def _get_trading_data(df: pd.DataFrame) -> Tuple[pd.Series, pd.Series, pd.Series]:
         """Return daily volume in shares, amount in yuan and unadjusted VWAP."""
         volume = pd.to_numeric(df["Volume"], errors="coerce").astype(float) * 100
         amount = pd.to_numeric(df["AMount"], errors="coerce").astype(float) * 1000
@@ -304,7 +304,7 @@ class Alpha158(DataHandler):
 
         # Adjusted prices
         adj_factor = df["Adj_factor"]
-        open = df["Open"] * adj_factor
+        open_price = df["Open"] * adj_factor
         close = df["Close"] * adj_factor
         high = df["High"] * adj_factor
         low = df["Low"] * adj_factor
@@ -326,17 +326,17 @@ class Alpha158(DataHandler):
             ep,
             bp,
             sp,
-            (high - low) / open,
-            (close - open) / open,
-            (close - open) / ((high - low) + 1e-12),
-            (high - Greater(open, close)) / open,
-            (high - Greater(open, close)) / ((high - low) + 1e-12),
-            (Less(open, close) - low) / open,
-            (Less(open, close) - low) / ((high - low) + 1e-12),
-            (2 * close - high - low) / open,
+            (high - low) / open_price,
+            (close - open_price) / open_price,
+            (close - open_price) / ((high - low) + 1e-12),
+            (high - Greater(open_price, close)) / open_price,
+            (high - Greater(open_price, close)) / ((high - low) + 1e-12),
+            (Less(open_price, close) - low) / open_price,
+            (Less(open_price, close) - low) / ((high - low) + 1e-12),
+            (2 * close - high - low) / open_price,
             (2 * close - high - low) / ((high - low) + 1e-12),
             Log(close / Ref(close, 1)),
-            Log(open / Ref(close, 1)),
+            Log(open_price / Ref(close, 1)),
             high / close,
             low / close,
             vwap / close,
@@ -373,35 +373,32 @@ class Alpha158(DataHandler):
         # Rolling features
         windows = [5, 10, 20, 30, 60]
 
-        # https://www.investopedia.com/terms/r/rateofchange.asp
-        # Rate of change, the price change in the past d days, divided by latest close price to remove unit
+        # Ratio of the close d trading days ago to the current close.
         for d in windows:
             features.append(Ref(close, d) / close)
             feature_names.append("CS_ROC%d" % d)
 
-        # https://www.investopedia.com/ask/answers/071414/whats-difference-between-moving-average-and-weighted-moving-average.asp
-        # Simple Moving Average, the simple moving average in the past d days, divided by latest close price to remove unit
+        # Rolling mean of closing prices relative to the current close.
         for d in windows:
             features.append(Mean(close, d) / close)
             feature_names.append("CS_MA%d" % d)
 
-        # The standard diviation of close price for the past d days, divided by latest close price to remove unit
+        # Rolling standard deviation of closing prices relative to the current close.
         for d in windows:
             features.append(Std(close, d) / close)
             feature_names.append("CS_STD%d" % d)
 
-        # The rate of close price change in the past d days, divided by latest close price to remove unit
-        # For example, price increase 10 dollar per day in the past d days, then Slope will be 10.
+        # Slope of the rolling price trend scaled by the current close.
         for d in windows:
             features.append(Slope(close, d) / close)
             feature_names.append("CS_BETA%d" % d)
 
-        # The redisdual for linear regression for the past d days, represent the trend linearity for past d days.
+        # Latest residual from the rolling price trend scaled by the current close.
         for d in windows:
             features.append(Resi(close, d) / close)
             feature_names.append("CS_RESI%d" % d)
 
-        # The R-sqaure value of linear regression for the past d days, represent the trend linear
+        # R-squared of the rolling linear trend in closing prices.
         for d in windows:
             features.append(Rsquare(close, d))
             feature_names.append("CS_RSQR%d" % d)
@@ -416,48 +413,39 @@ class Alpha158(DataHandler):
             features.append(Min(low, d) / close)
             feature_names.append("CS_MIN%d" % d)
 
-        # The 80% quantile of past d day's close price, divided by latest close price to remove unit
-        # Used with MIN and MAX
+        # Rolling 80th percentile of closing prices relative to the current close.
         for d in windows:
             features.append(Quantile(close, d, 0.8) / close)
             feature_names.append("CS_QTLU%d" % d)
 
-        # The 20% quantile of past d day's close price, divided by latest close price to remove unit
+        # Rolling 20th percentile of closing prices relative to the current close.
         for d in windows:
             features.append(Quantile(close, d, 0.2) / close)
             feature_names.append("CS_QTLD%d" % d)
 
-        # Get the percentile of current close price in past d day's close price.
-        # Represent the current price level comparing to past N days, add additional information to moving average.
+        # Percentile rank of the current close within the rolling window.
         for d in windows:
             features.append(Rank(close, d))
             feature_names.append("CS_RANK%d" % d)
 
-        # Represent the price position between upper and lower resistent price for past d days.
+        # Position of the current close within the rolling high-low range.
         for d in windows:
             features.append(
                 (close - Min(low, d)) / (Max(high, d) - Min(low, d) + 1e-12)
             )
             feature_names.append("CS_RSV%d" % d)
 
-        # The number of days between current date and previous highest price date.
-        # Part of Aroon Indicator https://www.investopedia.com/terms/a/aroon.asp
-        # The indicator measures the time between highs and the time between lows over a time period.
-        # The idea is that strong uptrends will regularly see new highs, and strong downtrends will regularly see new lows.
+        # One-based position of the first window high, divided by d.
         for d in windows:
             features.append(IdxMax(high, d) / d)
             feature_names.append("CS_IMAX%d" % d)
 
-        # The number of days between current date and previous lowest price date.
-        # Part of Aroon Indicator https://www.investopedia.com/terms/a/aroon.asp
-        # The indicator measures the time between highs and the time between lows over a time period.
-        # The idea is that strong uptrends will regularly see new highs, and strong downtrends will regularly see new lows.
+        # One-based position of the first window low, divided by d.
         for d in windows:
             features.append(IdxMin(low, d) / d)
             feature_names.append("CS_IMIN%d" % d)
 
-        # The time period between previous lowest-price date occur after highest price date.
-        # Large value suggest downward momemtum.
+        # Positive when the window high occurs after the window low.
         for d in windows:
             features.append((IdxMax(high, d) - IdxMin(low, d)) / d)
             feature_names.append("CS_IMXD%d" % d)
@@ -506,8 +494,7 @@ class Alpha158(DataHandler):
         # The volume weighted price change volatility
         for d in windows:
             features.append(
-                Std(Abs(returns) * volume, d)
-                / (Mean(Abs(returns) * volume, d) + 1e-12)
+                Std(Abs(returns) * volume, d) / (Mean(Abs(returns) * volume, d) + 1e-12)
             )
             feature_names.append("CS_WVMA%d" % d)
 
@@ -540,9 +527,7 @@ class Alpha158(DataHandler):
 
         # Daily liquidity: price impact per yuan and average trading capacity.
         illiquidity = returns.abs() / amount.replace(0, np.nan)
-        features.append(
-            np.log1p(illiquidity.rolling(20, min_periods=20).mean() * 1e8)
-        )
+        features.append(np.log1p(illiquidity.rolling(20, min_periods=20).mean() * 1e8))
         feature_names.append("CS_AMIHUD20")
 
         features.append(np.log1p(amount.rolling(20, min_periods=20).mean()))
@@ -674,7 +659,7 @@ class Alpha158(DataHandler):
             volumes[returns < 0].mean() / mean_volume if volume_complete else np.nan
         )
 
-        # Opening and closing half-hours use the full day for amount and variance shares.
+        # Opening and closing half-hour shares use full-day totals.
         total_amount = group["AMount"].sum()
         amount_complete = (
             day_complete and group["AMount"].notna().all() and total_amount > 0
@@ -926,9 +911,9 @@ class Alpha158(DataHandler):
     def process(
         self,
         df: pd.DataFrame,
-        feature_names: List[str] = [],
-        label_names: List[str] = [],
-        processors: List[Processor] = [],
+        feature_names: Sequence[str] = (),
+        label_names: Sequence[str] = (),
+        processors: Sequence[Processor] = (),
         fit_mask: Optional[pd.Series] = None,
         reference_mask: Optional[pd.Series] = None,
         transform_mask: Optional[pd.Series] = None,
@@ -1116,9 +1101,7 @@ class Alpha158(DataHandler):
         for window in [5, 10, 20, 30, 60]:
             name = f"CS_TURN_EMA{window}"
             if name in feature_df.columns:
-                values = turnover.groupby(level="Instrument").transform(
-                    lambda group: EMA(group, window)
-                )
+                values = turnover.groupby(level="Instrument").transform(EMA, window)
                 feature_df[name] = values.reindex(feature_df.index).astype("float32")
         return feature_df
 
@@ -1243,12 +1226,12 @@ class MarketAlpha158(Alpha158):
         end_time: str = "",
         fit_start_time: str = "",
         fit_end_time: str = "",
-        market_names: List[str] = [],
+        market_names: Sequence[str] = (),
         label_price: str = "close",
         use_hf_features: bool = False,
-        processors: List[Processor] = [],
-        market_processors: List[Processor] = [],
-    ):
+        processors: Sequence[dict] = (),
+        market_processors: Sequence[dict] = (),
+    ) -> None:
         super().__init__(
             data_dir,
             instruments,
@@ -1262,7 +1245,7 @@ class MarketAlpha158(Alpha158):
         )
 
         self.benchmark = instruments if isinstance(instruments, str) else "000906.SH"
-        self.market_names = market_names
+        self.market_names = list(market_names)
         self.market_feature_names = []
         self.market_processors = [
             init_instance_by_config(proc) for proc in market_processors
@@ -1392,7 +1375,7 @@ class MarketAlpha158(Alpha158):
             ),
         )
 
-    def _extract_risk_factors(self, raw_data):
+    def _extract_risk_factors(self, raw_data: dict) -> pd.DataFrame:
         """Keep raw exposures separate from neutralized CS features."""
         benchmark = DataLoader.load_market_features(
             self.data_dir,
@@ -1415,8 +1398,8 @@ class MarketAlpha158(Alpha158):
             daily["Is_suspend"].eq(0), axis=0
         )
         frames = []
-        for instrument, stock in daily.groupby(level="Instrument", sort=False):
-            stock = stock.droplevel("Instrument").reindex(dates)
+        for instrument, group in daily.groupby(level="Instrument", sort=False):
+            stock = group.droplevel("Instrument").reindex(dates)
             price = (stock["Close"] * stock["Adj_factor"]).where(
                 stock["Close"].gt(0) & stock["Adj_factor"].gt(0)
             )
@@ -1457,8 +1440,8 @@ class MarketAlpha158(Alpha158):
             reference &= stocks.index.swaplevel().isin(self.instruments_d)
 
         residuals = np.full(len(stocks), np.nan, dtype="float32")
-        for rows in stocks.groupby(level="Date", sort=False).indices.values():
-            rows = rows[valid[rows]]
+        for day_rows in stocks.groupby(level="Date", sort=False).indices.values():
+            rows = day_rows[valid[day_rows]]
             fit_mask = reference[rows]
             fit_rows = rows[fit_mask]
             sectors = np.unique(industry[fit_rows])
@@ -1546,15 +1529,14 @@ class MarketAlpha158(Alpha158):
                 market_feature_df,
                 on="Date",
                 how="inner",
+                validate="many_to_one",
             )
             .set_index(["Date", "Instrument"])
             .sort_index()
         )
 
-        # Validation
-        assert (
-            feature_label_df.shape[0] == market_feature_label_df.shape[0]
-        ), "Mismatch in row counts after merging."
+        if len(market_feature_label_df) != len(feature_label_df):
+            raise ValueError("Missing market features for one or more trading dates.")
 
         self.feature_names.extend(self.market_feature_names)
 
@@ -1567,13 +1549,13 @@ class MarketAlpha158(Alpha158):
         risk.loc[dates.isin(calendar[:60]), ["BETA60", "RESVOL60", "MOM60"]] = np.nan
         return pd.concat([market_feature_label_df, risk], axis=1)
 
-    def load(self, filepath: str):
+    def load(self, filepath: str) -> None:
         with open(filepath, "rb") as f:
             loaded_components = pickle.load(f)
             self.processors = loaded_components["processors"]
             self.market_processors = loaded_components["market_processors"]
 
-    def save(self, filepath: str):
+    def save(self, filepath: str) -> None:
         components_to_save = {
             "processors": self.processors,
             "market_processors": self.market_processors,
