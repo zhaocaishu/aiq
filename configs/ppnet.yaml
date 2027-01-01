@@ -41,7 +41,6 @@ data_handler:
         kwargs:
           fields_group: "feature"
           include_cols:
-            - "TS_RET_1D"
             - "TS_OVERNIGHT_RET"
             - "TS_HF_OPEN_RET"
             - "TS_HF_TAIL_RET"
@@ -82,7 +81,7 @@ dataset:
       train: ["2016-01-01", "2021-12-21"]
       valid: ["2022-01-01", "2022-12-21"]
       test: ["2023-01-01", "2023-12-31"]
-    seq_len: 20
+    seq_len: 10
     label_names: ["RET_5D"]
     use_augmentation: false
 model:

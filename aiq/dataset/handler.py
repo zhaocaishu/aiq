@@ -166,14 +166,10 @@ class Alpha158(DataHandler):
         self.hf_feature_names = []
         self.label_names = list(self.LABEL_EXIT_OFFSETS)
 
-    def _get_calendar_index(self) -> pd.DatetimeIndex:
-        """Return a normalized, unique and sorted trading calendar."""
         calendar = pd.DatetimeIndex(pd.to_datetime(self.calendar, errors="coerce"))
-        calendar = calendar.dropna().normalize().unique().sort_values()
-        if calendar.empty:
+        self.calendar_index = calendar.dropna().normalize().unique().sort_values()
+        if self.calendar_index.empty:
             raise ValueError("Trading calendar is empty.")
-
-        return calendar
 
     def _align_instrument_to_calendar(
         self,
@@ -262,9 +258,8 @@ class Alpha158(DataHandler):
                 date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
                 raise ValueError(f"{date} {instrument}: {column} 必须为 0 或 1")
 
-        calendar = self._get_calendar_index()
         aligned_frames = [
-            self._align_instrument_to_calendar(group, calendar)
+            self._align_instrument_to_calendar(group, self.calendar_index)
             for _, group in df.groupby("Instrument", sort=False)
         ]
         aligned_frames = [frame for frame in aligned_frames if not frame.empty]
@@ -278,16 +273,9 @@ class Alpha158(DataHandler):
             .reset_index(drop=True)
         )
 
-    def extract_instrument_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        # Fundamental data
-        ind_class_l1 = df["Ind_class_l1"]
-        ind_class_l2 = df["Ind_class_l2"]
-        cap = np.log(df["Circ_mv"])
-        ep = (1.0 / df["Pe_ttm"].replace(0, np.nan)).fillna(0)
-        bp = (1.0 / df["Pb"].replace(0, np.nan)).fillna(0)
-        sp = (1.0 / df["Ps_ttm"].replace(0, np.nan)).fillna(0)
-
-        # Volume & amount
+    @staticmethod
+    def _get_trading_data(df: pd.DataFrame):
+        """Return daily volume in shares, amount in yuan and unadjusted VWAP."""
         volume = pd.to_numeric(df["Volume"], errors="coerce").astype(float) * 100
         amount = pd.to_numeric(df["AMount"], errors="coerce").astype(float) * 1000
         trading = df["Is_suspend"].eq(0)
@@ -298,6 +286,20 @@ class Alpha158(DataHandler):
         if invalid.any():
             date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
             raise ValueError(f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP")
+        return volume, amount, vwap
+
+    def extract_instrument_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        # Fundamental data
+        ind_class_l1 = df["Ind_class_l1"]
+        ind_class_l2 = df["Ind_class_l2"]
+        cap = np.log(df["Circ_mv"])
+        ep = (1.0 / df["Pe_ttm"].replace(0, np.nan)).fillna(0)
+        bp = (1.0 / df["Pb"].replace(0, np.nan)).fillna(0)
+        sp = (1.0 / df["Ps_ttm"].replace(0, np.nan)).fillna(0)
+
+        # Volume & amount
+        trading = df["Is_suspend"].eq(0)
+        volume, amount, vwap = self._get_trading_data(df)
         vwap = vwap.where(trading, df["Close"])
 
         # Adjusted prices
@@ -310,6 +312,7 @@ class Alpha158(DataHandler):
 
         # Turnover rate
         turn = df["Turnover_rate_f"].where(trading)
+        returns = close.where(trading).pct_change(fill_method=None)
 
         # Moneyflow
         mfd_inflow_vol_ratio = df["Mfd_inflow_vol_ratio"]
@@ -369,275 +372,181 @@ class Alpha158(DataHandler):
 
         # Rolling features
         windows = [5, 10, 20, 30, 60]
-        include = None
-        exclude = ["CS_SUMN", "CS_SUMD", "CS_CNTN", "CS_CNTD", "CS_VSUMN", "CS_VSUMD"]
 
-        def use(x):
-            return x not in exclude and (include is None or x in include)
+        # https://www.investopedia.com/terms/r/rateofchange.asp
+        # Rate of change, the price change in the past d days, divided by latest close price to remove unit
+        for d in windows:
+            features.append(Ref(close, d) / close)
+            feature_names.append("CS_ROC%d" % d)
 
-        if use("CS_ROC"):
-            # https://www.investopedia.com/terms/r/rateofchange.asp
-            # Rate of change, the price change in the past d days, divided by latest close price to remove unit
-            for d in windows:
-                features.append(Ref(close, d) / close)
-                feature_names.append("CS_ROC%d" % d)
+        # https://www.investopedia.com/ask/answers/071414/whats-difference-between-moving-average-and-weighted-moving-average.asp
+        # Simple Moving Average, the simple moving average in the past d days, divided by latest close price to remove unit
+        for d in windows:
+            features.append(Mean(close, d) / close)
+            feature_names.append("CS_MA%d" % d)
 
-        if use("CS_MA"):
-            # https://www.investopedia.com/ask/answers/071414/whats-difference-between-moving-average-and-weighted-moving-average.asp
-            # Simple Moving Average, the simple moving average in the past d days, divided by latest close price to remove unit
-            for d in windows:
-                features.append(Mean(close, d) / close)
-                feature_names.append("CS_MA%d" % d)
+        # The standard diviation of close price for the past d days, divided by latest close price to remove unit
+        for d in windows:
+            features.append(Std(close, d) / close)
+            feature_names.append("CS_STD%d" % d)
 
-        if use("CS_STD"):
-            # The standard diviation of close price for the past d days, divided by latest close price to remove unit
-            for d in windows:
-                features.append(Std(close, d) / close)
-                feature_names.append("CS_STD%d" % d)
+        # The rate of close price change in the past d days, divided by latest close price to remove unit
+        # For example, price increase 10 dollar per day in the past d days, then Slope will be 10.
+        for d in windows:
+            features.append(Slope(close, d) / close)
+            feature_names.append("CS_BETA%d" % d)
 
-        if use("CS_BETA"):
-            # The rate of close price change in the past d days, divided by latest close price to remove unit
-            # For example, price increase 10 dollar per day in the past d days, then Slope will be 10.
-            for d in windows:
-                features.append(Slope(close, d) / close)
-                feature_names.append("CS_BETA%d" % d)
+        # The redisdual for linear regression for the past d days, represent the trend linearity for past d days.
+        for d in windows:
+            features.append(Resi(close, d) / close)
+            feature_names.append("CS_RESI%d" % d)
 
-        if use("CS_RESI"):
-            # The redisdual for linear regression for the past d days, represent the trend linearity for past d days.
-            for d in windows:
-                features.append(Resi(close, d) / close)
-                feature_names.append("CS_RESI%d" % d)
+        # The R-sqaure value of linear regression for the past d days, represent the trend linear
+        for d in windows:
+            features.append(Rsquare(close, d))
+            feature_names.append("CS_RSQR%d" % d)
 
-        if use("CS_RSQR"):
-            # The R-sqaure value of linear regression for the past d days, represent the trend linear
-            for d in windows:
-                features.append(Rsquare(close, d))
-                feature_names.append("CS_RSQR%d" % d)
+        # The max price for past d days, divided by latest close price to remove unit
+        for d in windows:
+            features.append(Max(high, d) / close)
+            feature_names.append("CS_MAX%d" % d)
 
-        if use("CS_MAX"):
-            # The max price for past d days, divided by latest close price to remove unit
-            for d in windows:
-                features.append(Max(high, d) / close)
-                feature_names.append("CS_MAX%d" % d)
+        # The low price for past d days, divided by latest close price to remove unit
+        for d in windows:
+            features.append(Min(low, d) / close)
+            feature_names.append("CS_MIN%d" % d)
 
-        if use("CS_MIN"):
-            # The low price for past d days, divided by latest close price to remove unit
-            for d in windows:
-                features.append(Min(low, d) / close)
-                feature_names.append("CS_MIN%d" % d)
+        # The 80% quantile of past d day's close price, divided by latest close price to remove unit
+        # Used with MIN and MAX
+        for d in windows:
+            features.append(Quantile(close, d, 0.8) / close)
+            feature_names.append("CS_QTLU%d" % d)
 
-        if use("CS_QTLU"):
-            # The 80% quantile of past d day's close price, divided by latest close price to remove unit
-            # Used with MIN and MAX
-            for d in windows:
-                features.append(Quantile(close, d, 0.8) / close)
-                feature_names.append("CS_QTLU%d" % d)
+        # The 20% quantile of past d day's close price, divided by latest close price to remove unit
+        for d in windows:
+            features.append(Quantile(close, d, 0.2) / close)
+            feature_names.append("CS_QTLD%d" % d)
 
-        if use("CS_QTLD"):
-            # The 20% quantile of past d day's close price, divided by latest close price to remove unit
-            for d in windows:
-                features.append(Quantile(close, d, 0.2) / close)
-                feature_names.append("CS_QTLD%d" % d)
+        # Get the percentile of current close price in past d day's close price.
+        # Represent the current price level comparing to past N days, add additional information to moving average.
+        for d in windows:
+            features.append(Rank(close, d))
+            feature_names.append("CS_RANK%d" % d)
 
-        if use("CS_RANK"):
-            # Get the percentile of current close price in past d day's close price.
-            # Represent the current price level comparing to past N days, add additional information to moving average.
-            for d in windows:
-                features.append(Rank(close, d))
-                feature_names.append("CS_RANK%d" % d)
+        # Represent the price position between upper and lower resistent price for past d days.
+        for d in windows:
+            features.append(
+                (close - Min(low, d)) / (Max(high, d) - Min(low, d) + 1e-12)
+            )
+            feature_names.append("CS_RSV%d" % d)
 
-        if use("CS_RSV"):
-            # Represent the price position between upper and lower resistent price for past d days.
-            for d in windows:
-                features.append(
-                    (close - Min(low, d)) / (Max(high, d) - Min(low, d) + 1e-12)
+        # The number of days between current date and previous highest price date.
+        # Part of Aroon Indicator https://www.investopedia.com/terms/a/aroon.asp
+        # The indicator measures the time between highs and the time between lows over a time period.
+        # The idea is that strong uptrends will regularly see new highs, and strong downtrends will regularly see new lows.
+        for d in windows:
+            features.append(IdxMax(high, d) / d)
+            feature_names.append("CS_IMAX%d" % d)
+
+        # The number of days between current date and previous lowest price date.
+        # Part of Aroon Indicator https://www.investopedia.com/terms/a/aroon.asp
+        # The indicator measures the time between highs and the time between lows over a time period.
+        # The idea is that strong uptrends will regularly see new highs, and strong downtrends will regularly see new lows.
+        for d in windows:
+            features.append(IdxMin(low, d) / d)
+            feature_names.append("CS_IMIN%d" % d)
+
+        # The time period between previous lowest-price date occur after highest price date.
+        # Large value suggest downward momemtum.
+        for d in windows:
+            features.append((IdxMax(high, d) - IdxMin(low, d)) / d)
+            feature_names.append("CS_IMXD%d" % d)
+
+        # The correlation between absolute close price and log scaled trading volume
+        for d in windows:
+            features.append(Corr(close, Log(volume + 1), d))
+            feature_names.append("CS_CORR%d" % d)
+
+        # The correlation between price change ratio and volume change ratio
+        for d in windows:
+            features.append(
+                Corr(
+                    Log(close / Ref(close, 1)),
+                    Log(volume + 1.0) - Ref(Log(volume + 1.0), 1),
+                    d,
                 )
-                feature_names.append("CS_RSV%d" % d)
+            )
+            feature_names.append("CS_CORD%d" % d)
 
-        if use("CS_IMAX"):
-            # The number of days between current date and previous highest price date.
-            # Part of Aroon Indicator https://www.investopedia.com/terms/a/aroon.asp
-            # The indicator measures the time between highs and the time between lows over a time period.
-            # The idea is that strong uptrends will regularly see new highs, and strong downtrends will regularly see new lows.
-            for d in windows:
-                features.append(IdxMax(high, d) / d)
-                feature_names.append("CS_IMAX%d" % d)
+        # Fraction of observable daily returns that are positive.
+        up = returns.gt(0).astype(float).where(returns.notna())
+        for d in windows:
+            features.append(Mean(up, d))
+            feature_names.append("CS_CNTP%d" % d)
 
-        if use("CS_IMIN"):
-            # The number of days between current date and previous lowest price date.
-            # Part of Aroon Indicator https://www.investopedia.com/terms/a/aroon.asp
-            # The indicator measures the time between highs and the time between lows over a time period.
-            # The idea is that strong uptrends will regularly see new highs, and strong downtrends will regularly see new lows.
-            for d in windows:
-                features.append(IdxMin(low, d) / d)
-                feature_names.append("CS_IMIN%d" % d)
+        # The total gain / the absolute total price changed
+        # Similar to RSI indicator. https://www.investopedia.com/terms/r/rsi.asp
+        for d in windows:
+            features.append(
+                Sum(Greater(close - Ref(close, 1), 0), d)
+                / (Sum(Abs(close - Ref(close, 1)), d) + 1e-12)
+            )
+            feature_names.append("CS_SUMP%d" % d)
 
-        if use("CS_IMXD"):
-            # The time period between previous lowest-price date occur after highest price date.
-            # Large value suggest downward momemtum.
-            for d in windows:
-                features.append((IdxMax(high, d) - IdxMin(low, d)) / d)
-                feature_names.append("CS_IMXD%d" % d)
+        # Simple Volume Moving average: https://www.barchart.com/education/technical-indicators/volume_moving_average
+        for d in windows:
+            features.append(volume / (Mean(volume, d) + 1e-12))
+            feature_names.append("CS_VMA%d" % d)
 
-        if use("CS_CORR"):
-            # The correlation between absolute close price and log scaled trading volume
-            for d in windows:
-                features.append(Corr(close, Log(volume + 1), d))
-                feature_names.append("CS_CORR%d" % d)
+        # Coefficient of variation of daily trading volume.
+        for d in windows:
+            features.append(Std(volume, d) / (Mean(volume, d) + 1e-12))
+            feature_names.append("CS_VOLUME_CV%d" % d)
 
-        if use("CS_CORD"):
-            # The correlation between price change ratio and volume change ratio
-            for d in windows:
-                features.append(
-                    Corr(
-                        Log(close / Ref(close, 1)),
-                        Log(volume + 1.0) - Ref(Log(volume + 1.0), 1),
-                        d,
-                    )
-                )
-                feature_names.append("CS_CORD%d" % d)
+        # The volume weighted price change volatility
+        for d in windows:
+            features.append(
+                Std(Abs(returns) * volume, d)
+                / (Mean(Abs(returns) * volume, d) + 1e-12)
+            )
+            feature_names.append("CS_WVMA%d" % d)
 
-        if use("CS_CNTP"):
-            # The percentage of days in past d days that price go up.
-            for d in windows:
-                features.append(Mean(close > Ref(close, 1), d))
-                feature_names.append("CS_CNTP%d" % d)
+        # The total volume increase / the absolute total volume changed
+        for d in windows:
+            features.append(
+                Sum(Greater(volume - Ref(volume, 1), 0), d)
+                / (Sum(Abs(volume - Ref(volume, 1)), d) + 1e-12)
+            )
+            feature_names.append("CS_VSUMP%d" % d)
 
-        if use("CS_CNTN"):
-            # The percentage of days in past d days that price go down.
-            for d in windows:
-                features.append(Mean(close < Ref(close, 1), d))
-                feature_names.append("CS_CNTN%d" % d)
+        for d in windows:
+            features.append(EMA(turn, d))
+            feature_names.append("CS_TURN_EMA%d" % d)
 
-        if use("CS_CNTD"):
-            # The diff between past up day and past down day
-            for d in windows:
-                features.append(
-                    Mean(close > Ref(close, 1), d) - Mean(close < Ref(close, 1), d)
-                )
-                feature_names.append("CS_CNTD%d" % d)
-
-        if use("CS_SUMP"):
-            # The total gain / the absolute total price changed
-            # Similar to RSI indicator. https://www.investopedia.com/terms/r/rsi.asp
-            for d in windows:
-                features.append(
-                    Sum(Greater(close - Ref(close, 1), 0), d)
-                    / (Sum(Abs(close - Ref(close, 1)), d) + 1e-12)
-                )
-                feature_names.append("CS_SUMP%d" % d)
-
-        if use("CS_SUMN"):
-            # The total lose / the absolute total price changed
-            # Can be derived from SUMP by SUMN = 1 - SUMP
-            # Similar to RSI indicator. https://www.investopedia.com/terms/r/rsi.asp
-            for d in windows:
-                features.append(
-                    Sum(Greater(Ref(close, 1) - close, 0), d)
-                    / (Sum(Abs(close - Ref(close, 1)), d) + 1e-12)
-                )
-                feature_names.append("CS_SUMN%d" % d)
-
-        if use("CS_SUMD"):
-            # The diff ratio between total gain and total lose
-            # Similar to RSI indicator. https://www.investopedia.com/terms/r/rsi.asp
-            for d in windows:
-                features.append(
-                    (
-                        Sum(Greater(close - Ref(close, 1), 0), d)
-                        - Sum(Greater(Ref(close, 1) - close, 0), d)
-                    )
-                    / (Sum(Abs(close - Ref(close, 1)), d) + 1e-12)
-                )
-                feature_names.append("CS_SUMD%d" % d)
-
-        if use("CS_VMA"):
-            # Simple Volume Moving average: https://www.barchart.com/education/technical-indicators/volume_moving_average
-            for d in windows:
-                features.append(volume / (Mean(volume, d) + 1e-12))
-                feature_names.append("CS_VMA%d" % d)
-
-        if use("CS_VOLUME_CV"):
-            # Coefficient of variation of daily trading volume.
-            for d in windows:
-                features.append(Std(volume, d) / (Mean(volume, d) + 1e-12))
-                feature_names.append("CS_VOLUME_CV%d" % d)
-
-        if use("CS_WVMA"):
-            # The volume weighted price change volatility
-            for d in windows:
-                features.append(
-                    Std(Abs(close / Ref(close, 1) - 1) * volume, d)
-                    / (Mean(Abs(close / Ref(close, 1) - 1) * volume, d) + 1e-12)
-                )
-                feature_names.append("CS_WVMA%d" % d)
-
-        if use("CS_VSUMP"):
-            # The total volume increase / the absolute total volume changed
-            for d in windows:
-                features.append(
-                    Sum(Greater(volume - Ref(volume, 1), 0), d)
-                    / (Sum(Abs(volume - Ref(volume, 1)), d) + 1e-12)
-                )
-                feature_names.append("CS_VSUMP%d" % d)
-
-        if use("CS_VSUMN"):
-            # The total volume increase / the absolute total volume changed
-            for d in windows:
-                features.append(
-                    Sum(Greater(Ref(volume, 1) - volume, 0), d)
-                    / (Sum(Abs(volume - Ref(volume, 1)), d) + 1e-12)
-                )
-                feature_names.append("CS_VSUMN%d" % d)
-
-        if use("CS_VSUMD"):
-            # The diff ratio between total volume increase and total volume decrease
-            # RSI indicator for volume
-            for d in windows:
-                features.append(
-                    (
-                        Sum(Greater(volume - Ref(volume, 1), 0), d)
-                        - Sum(Greater(Ref(volume, 1) - volume, 0), d)
-                    )
-                    / (Sum(Abs(volume - Ref(volume, 1)), d) + 1e-12)
-                )
-                feature_names.append("CS_VSUMD%d" % d)
-
-        if use("CS_TURN_EMA"):
-            for d in windows:
-                features.append(EMA(turn, d))
-                feature_names.append("CS_TURN_EMA%d" % d)
-
-        if use("CS_TURN_STD"):
-            for d in windows:
-                features.append(Std(turn, d))
-                feature_names.append("CS_TURN_STD%d" % d)
+        for d in windows:
+            features.append(Std(turn, d))
+            feature_names.append("CS_TURN_STD%d" % d)
 
         # Return volatility
-        returns = close / Ref(close, 1) - 1
         return_std = returns.rolling(20, min_periods=20).std()
-        if use("CS_RET_STD"):
-            features.append(return_std)
-            feature_names.append("CS_RET_STD20")
+        features.append(return_std)
+        feature_names.append("CS_RET_STD20")
 
-        if use("CS_RISK_ADJ_RET"):
-            # Keep a 0.1% daily volatility floor for near-flat histories.
-            features.append(
-                (close / Ref(close, 5) - 1) / (return_std.clip(lower=1e-3) * np.sqrt(5))
-            )
-            feature_names.append("CS_RISK_ADJ_RET5")
+        # Keep a 0.1% daily volatility floor for near-flat histories.
+        features.append(
+            (close / Ref(close, 5) - 1) / (return_std.clip(lower=1e-3) * np.sqrt(5))
+        )
+        feature_names.append("CS_RISK_ADJ_RET5")
 
         # Daily liquidity: price impact per yuan and average trading capacity.
-        if use("CS_AMIHUD"):
-            illiquidity = returns.abs() / amount.replace(0, np.nan)
-            features.append(
-                np.log1p(illiquidity.rolling(20, min_periods=20).mean() * 1e8)
-            )
-            feature_names.append("CS_AMIHUD20")
+        illiquidity = returns.abs() / amount.replace(0, np.nan)
+        features.append(
+            np.log1p(illiquidity.rolling(20, min_periods=20).mean() * 1e8)
+        )
+        feature_names.append("CS_AMIHUD20")
 
-        if use("CS_LOG_AMT"):
-            features.append(np.log1p(amount.rolling(20, min_periods=20).mean()))
-            feature_names.append("CS_LOG_AMT20")
+        features.append(np.log1p(amount.rolling(20, min_periods=20).mean()))
+        feature_names.append("CS_LOG_AMT20")
 
         # Feature names
         self.feature_names = feature_names
@@ -858,7 +767,7 @@ class Alpha158(DataHandler):
         # Align regular bars by trading day and time slot.
         keys = ["Date", "Bar_minute"]
         slots = bars.loc[regular & ~bars.duplicated(keys, keep=False)].set_index(keys)
-        amount = slots["AMount"].unstack().reindex(self._get_calendar_index())
+        amount = slots["AMount"].unstack().reindex(self.calendar_index)
         close = slots["Close"].unstack()
         ret_5m = slots["Ret_5m"].unstack()
         valid = (close > 0) & (amount >= 0) & np.isfinite(ret_5m)
@@ -998,16 +907,7 @@ class Alpha158(DataHandler):
         if self.label_price == "close":
             price = df["Close"] * adj_factor
         elif self.label_price == "vwap":
-            volume = pd.to_numeric(df["Volume"], errors="coerce").astype(float) * 100
-            amount = pd.to_numeric(df["AMount"], errors="coerce").astype(float) * 1000
-            trading = df["Is_suspend"].eq(0)
-            vwap = amount / volume.where(trading & volume.gt(0))
-            invalid = trading & (~np.isfinite(vwap) | vwap.le(0))
-            if invalid.any():
-                date, instrument = df.loc[invalid, ["Date", "Instrument"]].iloc[0]
-                raise ValueError(
-                    f"{date} {instrument}: 成交量或成交额无效，无法计算 VWAP"
-                )
+            _, _, vwap = self._get_trading_data(df)
             price = vwap * adj_factor
         else:
             raise ValueError("label_price must be one of {'close', 'vwap'}")
@@ -1164,7 +1064,7 @@ class Alpha158(DataHandler):
         if daily is None or feature_df.empty:
             return feature_df
 
-        calendar = self._get_calendar_index()
+        calendar = self.calendar_index
         cache_start = quotes.groupby("Instrument")["Date"].min()
         output_dates = feature_df.index.to_frame(index=False)
         output_dates["Date"] = pd.to_datetime(output_dates["Date"])
@@ -1257,11 +1157,15 @@ class Alpha158(DataHandler):
 
         # Cached forward returns must not reveal quotations beyond this
         # handler's end date, even when those quotations exist in the cache.
-        calendar = self._get_calendar_index()
+        calendar = self.calendar_index
         dates = pd.to_datetime(feature_label_df.index.get_level_values("Date"))
         for name in self.label_names:
             offset = self.LABEL_EXIT_OFFSETS[name]
             feature_label_df.loc[dates.isin(calendar[-offset:]), name] = np.nan
+
+        if "residual_returns" in raw_data:
+            feature_label_df["TS_RET_1D"] = raw_data["residual_returns"]
+            feature_label_df["CS_RISK_ADJ_RET5"] = raw_data["risk_adj_ret5"]
 
         suspended = feature_label_df.pop("Is_suspend")
         is_st = feature_label_df.pop("Is_st")
@@ -1498,7 +1402,7 @@ class MarketAlpha158(Alpha158):
         )
         if benchmark is None or benchmark.empty:
             raise ValueError(f"Missing benchmark quotes for {self.benchmark}.")
-        dates = self._get_calendar_index().strftime("%Y-%m-%d")
+        dates = self.calendar_index.strftime("%Y-%m-%d")
         close = benchmark.set_index("Date")["Close"].reindex(dates)
         close = close.where(np.isfinite(close) & close.gt(0))
         market_returns = close.pct_change(fill_method=None)
@@ -1533,9 +1437,55 @@ class MarketAlpha158(Alpha158):
             pd.concat(frames).rename_axis("Date").set_index("Instrument", append=True)
         )
 
+    def _extract_residual_returns(self, raw_data: dict) -> pd.Series:
+        """Regress daily log returns on the previous trading day's exposures."""
+        stocks = raw_data["instrument"]
+        trading = stocks["Is_suspend"].eq(0)
+        risk = raw_data["risk"][["BETA60", "RESVOL60", "LTURN20"]]
+        exposures = stocks[["IND_CLS_L1", "FUND_CAP"]].join(risk)
+        exposures = exposures.where(trading, axis=0)
+        exposures = exposures.groupby(level="Instrument").shift(1)
+
+        industry = exposures.pop("IND_CLS_L1").to_numpy()
+        style = exposures.to_numpy(dtype=float)
+        returns = stocks["TS_RET_1D"].to_numpy(dtype=float)
+        valid = trading & stocks["Is_st"].eq(0) & np.isfinite(exposures["FUND_CAP"])
+        valid &= np.isfinite(industry) & np.isfinite(returns)
+        valid = valid.to_numpy(dtype=bool, na_value=False)
+        reference = np.isfinite(style).all(axis=1)
+        if self.instruments_d is not None:
+            reference &= stocks.index.swaplevel().isin(self.instruments_d)
+
+        residuals = np.full(len(stocks), np.nan, dtype="float32")
+        for rows in stocks.groupby(level="Date", sort=False).indices.values():
+            rows = rows[valid[rows]]
+            fit_mask = reference[rows]
+            fit_rows = rows[fit_mask]
+            sectors = np.unique(industry[fit_rows])
+            if len(fit_rows) <= len(sectors) + style.shape[1]:
+                continue
+
+            # Center on members so missing risk exposures take the reference mean.
+            x = style[rows] - style[fit_rows].mean(axis=0)
+            dummies = industry[rows, None] == sectors
+            x = np.column_stack((dummies, np.where(np.isfinite(x), x, 0)))
+            y = returns[rows]
+            coef = np.linalg.lstsq(x[fit_mask], y[fit_mask], rcond=None)[0]
+            # Keep pre-entry history only for industries represented in the fit.
+            residuals[rows] = np.where(dummies.any(axis=1), y - x @ coef, np.nan)
+        return pd.Series(residuals, index=stocks.index)
+
     def fetch_data(self) -> dict:
         raw_data = super().fetch_data()
         raw_data["risk"] = self._extract_risk_factors(raw_data).astype("float32")
+        raw_data["residual_returns"] = self._extract_residual_returns(raw_data)
+        # Scale the five-day move by residual volatility before that window.
+        residuals = raw_data["residual_returns"].groupby(level="Instrument")
+        risk_adj_ret5 = residuals.transform(
+            lambda r: r.rolling(5).sum()
+            / (r.shift(5).rolling(20).std().clip(lower=1e-3) * np.sqrt(5))
+        )
+        raw_data["risk_adj_ret5"] = risk_adj_ret5.astype("float32")
         market_df = DataLoader.load_markets_features(
             self.data_dir,
             self.market_names,
@@ -1611,7 +1561,7 @@ class MarketAlpha158(Alpha158):
         # A longer rolling cache must respect this window's lookback limits.
         risk = raw_data["risk"].reindex(market_feature_label_df.index)
         dates = risk.index.get_level_values("Date")
-        calendar = self._get_calendar_index().strftime("%Y-%m-%d")
+        calendar = self.calendar_index.strftime("%Y-%m-%d")
         risk.loc[dates.isin(calendar[:5]), "REV5"] = np.nan
         risk.loc[dates.isin(calendar[:19]), "LTURN20"] = np.nan
         risk.loc[dates.isin(calendar[:60]), ["BETA60", "RESVOL60", "MOM60"]] = np.nan
