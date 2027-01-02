@@ -77,7 +77,7 @@ dataset:
     universe: *market
     segments:
       test: ["2023-01-01", "2023-12-31"]
-    seq_len: 10
+    seq_len: 20
     label_names: ["RET_5D"]
     use_augmentation: false
 model:

@@ -7,7 +7,7 @@ from .embed import DataEmbedding
 
 
 class TemporalAttention(nn.Module):
-    """由市场状态调节的时间注意力。
+    """融合最后一个交易日的隐藏状态与市场状态调节的时间注意力输出。
 
     Args:
         d_model: 时序特征维度 D。
@@ -25,21 +25,29 @@ class TemporalAttention(nn.Module):
         super().__init__()
         self.q_trans = nn.Linear(d_model, d_model, bias=False)
         self.k_trans = nn.Linear(d_model, d_model, bias=False)
-        self.scale = math.sqrt(d_model)
-
-        # 市场状态投影从零开始，初始查询只依赖时序状态。
         self.regime_query_proj = nn.Linear(d_regime, d_model, bias=False)
+        self.proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.scale = math.sqrt(d_model)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        # 市场状态投影从零开始，初始查询只依赖时序状态。
         nn.init.zeros_(self.regime_query_proj.weight)
 
+        # 初始化为 [0, I]，保留原有的注意力汇总结果。
+        d_model = self.proj.out_features
+        nn.init.zeros_(self.proj.weight[:, :d_model])
+        nn.init.eye_(self.proj.weight[:, d_model:])
+
     def forward(self, z, regime_current):
-        query = self.q_trans(z[:, -1, :]) + self.regime_query_proj(
-            regime_current
-        )  # [N, D]
+        last = z[:, -1, :]
+        query = self.q_trans(last) + self.regime_query_proj(regime_current)  # [N, D]
         keys = self.k_trans(z)  # [N, T, D]
 
         scores = torch.matmul(keys, query.unsqueeze(-1)).squeeze(-1) / self.scale
         lam = torch.softmax(scores, dim=1).unsqueeze(1)  # [N, 1, T]
-        return torch.matmul(lam, z).squeeze(1)  # [N, D]
+        pooled = torch.matmul(lam, z).squeeze(1)  # [N, D]
+        return self.proj(torch.cat([last, pooled], dim=-1))
 
 
 class CrossAttention(nn.Module):
